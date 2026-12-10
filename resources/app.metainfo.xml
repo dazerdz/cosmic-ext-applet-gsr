@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.dazerdz.CosmicExtAppletGsr</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>GPU Screen Recorder Applet</name>
+  <summary>Quick recording, replay, and screenshot controls for GPU Screen Recorder</summary>
+  <developer id="io.github.dazerdz">
+    <name>DazerDz</name>
+  </developer>
+  <description>
+    <p>A COSMIC panel applet providing quick access to GPU Screen Recorder actions directly from your desktop panel.</p>
+    <p xml:lang="es">Un subprograma para el panel de COSMIC que ofrece acceso rápido a las acciones de GPU Screen Recorder directamente desde el escritorio.</p>
+    <ul>
+      <li>Start and stop recording with live status synchronization (reflects external keyboard shortcuts and UI actions)</li>
+      <li>Red top-right indicator dot on the panel icon while recording is active</li>
+      <li>Save instant replay buffer</li>
+      <li>Take focused monitor or region screenshots</li>
+      <li>Quickly open your standard XDG Pictures and Videos folders</li>
+    </ul>
+  </description>
+  <url type="homepage">https://github.com/dazerdz/cosmic-ext-applet-gsr</url>
+  <url type="bugtracker">https://github.com/dazerdz/cosmic-ext-applet-gsr/issues</url>
+  <url type="vcs-browser">https://github.com/dazerdz/cosmic-ext-applet-gsr</url>
+  <launchable type="desktop-id">io.github.dazerdz.CosmicExtAppletGsr.desktop</launchable>
+  <provides>
+    <id>com.system76.CosmicApplet</id>
+    <binary>cosmic-ext-applet-gsr</binary>
+  </provides>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Applet dropdown menu in idle state</caption>
+      <image type="source" width="1920" height="1200">https://raw.githubusercontent.com/dazerdz/cosmic-ext-applet-gsr/main/resources/screenshots/menu-idle.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Applet dropdown menu and panel dot indicator while recording</caption>
+      <image type="source" width="1920" height="1200">https://raw.githubusercontent.com/dazerdz/cosmic-ext-applet-gsr/main/resources/screenshots/menu-recording.png</image>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <release version="0.1.0" date="2026-12-09">
+      <description>
+        <p>Initial release with recording toggle, replay save, monitor and region screenshots, XDG folder shortcuts, live status monitoring, and Flatpak host bridge support.</p>
+      </description>
+    </release>
+  </releases>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+    <control>touch</control>
+  </supports>
+  <categories>
+    <category>COSMIC</category>
+    <category>AudioVideo</category>
+  </categories>
+  <keywords>
+    <keyword>Screen Recorder</keyword>
+  </keywords>
+  <content_rating type="oars-1.1" />
+</component>

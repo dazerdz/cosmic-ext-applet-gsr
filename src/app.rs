@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! COSMIC panel applet UI and event loop.
+
+use crate::fl;
+use crate::folders::{UserFolder, open_user_folder};
+use crate::gsr::{
+    GsrAction, GsrStatus, perform_action, poll_gsr_status, poll_gsr_status_async,
+    status_subscription,
+};
+use crate::runtime;
+use cosmic::cosmic_theme::Spacing;
+use cosmic::iced::widget::{column, container, row, stack};
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Limits, Padding, Shadow, Subscription, window};
+use cosmic::prelude::*;
+use cosmic::surface;
+use cosmic::theme;
+use cosmic::widget::{divider, icon, space, text};
+use cosmic::applet::{menu_button, padded_control};
+
+const ICON_SYMBOLIC_SVG: &[u8] = include_bytes!("../resources/icon-symbolic.svg");
+
+pub struct AppModel {
+    core: cosmic::Core,
+    popup: Option<window::Id>,
+    status: GsrStatus,
+    last_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    TogglePopup,
+    PopupClosed(window::Id),
+    StatusUpdated(GsrStatus),
+    RunGsr(GsrAction),
+    OpenFolder(UserFolder),
+    ActionFinished(Result<(), String>),
+}
+
+impl cosmic::Application for AppModel {
+    type Executor = cosmic::executor::Default;
+    type Flags = ();
+    type Message = Message;
+
+    const APP_ID: &'static str = "io.github.dazerdz.CosmicExtAppletGsr";
+
+    fn core(&self) -> &cosmic::Core {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut cosmic::Core {
+        &mut self.core
+    }
+
+    fn init(
+        core: cosmic::Core,
+        _flags: Self::Flags,
+    ) -> (Self, Task<cosmic::Action<Self::Message>>) {
+        let app = Self {
+            core,
+            popup: None,
+            status: poll_gsr_status(),
+            last_error: None,
+        };
+        (app, Task::none())
+    }
+
+    fn on_close_requested(&self, id: window::Id) -> Option<Message> {
+        Some(Message::PopupClosed(id))
+    }
+
+    fn view(&self) -> Element<'_, Self::Message> {
+        let suggested = self.core.applet.suggested_size(true);
+        let (major_pad, minor_pad) = self.core.applet.suggested_padding(true);
+        let (h_pad, v_pad) = if self.core.applet.is_horizontal() {
+            (major_pad, minor_pad)
+        } else {
+            (minor_pad, major_pad)
+        };
+
+        let handle = icon::from_svg_bytes(ICON_SYMBOLIC_SVG).symbolic(true);
+        let btn: Element<'_, Message> = self
+            .core
+            .applet
+            .icon_button_from_handle(handle)
+            .on_press(Message::TogglePopup)
+            .into();
+
+        let button_with_badge: Element<'_, Message> = if self.status.is_recording {
+            let dot_size = (f32::from(suggested.0) * 0.36).clamp(6.0, 10.0);
+            let dot = container(space::vertical().height(Length::Fixed(0.0)))
+                .width(Length::Fixed(dot_size))
+                .height(Length::Fixed(dot_size))
+                .class(cosmic::style::Container::Custom(Box::new(|theme| {
+                    let cosmic = theme.cosmic();
+                    container::Style {
+                        text_color: Some(Color::TRANSPARENT),
+                        background: Some(Background::Color(Color::from_rgb8(0xE5, 0x39, 0x35))),
+                        border: Border {
+                            radius: 999.0.into(),
+                            width: 1.0,
+                            color: cosmic.background(theme.transparent).base.into(),
+                        },
+                        shadow: Shadow::default(),
+                        icon_color: Some(Color::TRANSPARENT),
+                        snap: true,
+                    }
+                })));
+
+            let top_pad = (f32::from(v_pad) - 2.0).max(1.0);
+            let right_pad = (f32::from(h_pad) - 2.0).max(1.0);
+            let overlay = container(dot)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::End)
+                .align_y(Alignment::Start)
+                .padding(Padding {
+                    top: top_pad,
+                    right: right_pad,
+                    bottom: 0.0,
+                    left: 0.0,
+                });
+
+            stack![btn, overlay].into()
+        } else {
+            btn
+        };
+
+        self.core.applet.autosize_window(button_with_badge).into()
+    }
+
+    fn view_window(&self, id: window::Id) -> Element<'_, Self::Message> {
+        if self.popup != Some(id) {
+            return text("").into();
+        }
+
+        let Spacing {
+            space_xxs, space_s, ..
+        } = theme::active().cosmic().spacing;
+
+        // Block 1: GPU Screen Recorder controls
+        let record_row = if self.status.is_recording {
+            let active_dot = container(space::vertical().height(Length::Fixed(0.0)))
+                .width(Length::Fixed(8.0))
+                .height(Length::Fixed(8.0))
+                .class(cosmic::style::Container::Custom(Box::new(|_| {
+                    container::Style {
+                        background: Some(Background::Color(Color::from_rgb8(0xE5, 0x39, 0x35))),
+                        border: Border {
+                            radius: 999.0.into(),
+                            width: 0.0,
+                            color: Color::TRANSPARENT,
+                        },
+                        ..Default::default()
+                    }
+                })));
+
+            menu_button(
+                row![
+                    symbolic_icon("media-playback-stop-symbolic", 16),
+                    text::body(fl!("stop-recording")),
+                    space::horizontal().width(Length::Fill),
+                    active_dot,
+                    text::caption(fl!("recording-active")),
+                ]
+                .spacing(space_xxs)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::RunGsr(GsrAction::ToggleRecord {
+                currently_recording: true,
+            }))
+        } else {
+            menu_button(
+                row![
+                    symbolic_icon("media-record-symbolic", 16),
+                    text::body(fl!("start-recording")),
+                ]
+                .spacing(space_xxs)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::RunGsr(GsrAction::ToggleRecord {
+                currently_recording: false,
+            }))
+        };
+
+        let replay_row = menu_row(
+            "document-save-symbolic",
+            fl!("save-replay"),
+            Message::RunGsr(GsrAction::SaveReplay),
+            space_xxs,
+        );
+
+        let screenshot_monitor_row = menu_row(
+            "camera-photo-symbolic",
+            fl!("screenshot-monitor"),
+            Message::RunGsr(GsrAction::ScreenshotMonitor),
+            space_xxs,
+        );
+
+        let screenshot_region_row = menu_row(
+            "image-crop-rotate-symbolic",
+            fl!("screenshot-region"),
+            Message::RunGsr(GsrAction::ScreenshotRegion),
+            space_xxs,
+        );
+
+        // Block 2: Standard XDG folders
+        let pictures_row = menu_row(
+            "folder-pictures-symbolic",
+            fl!("pictures-folder"),
+            Message::OpenFolder(UserFolder::Pictures),
+            space_xxs,
+        );
+
+        let videos_row = menu_row(
+            "folder-videos-symbolic",
+            fl!("videos-folder"),
+            Message::OpenFolder(UserFolder::Videos),
+            space_xxs,
+        );
+
+        let mut content = column![
+            record_row,
+            replay_row,
+            screenshot_monitor_row,
+            screenshot_region_row,
+            padded_control(divider::horizontal::default()).padding([space_xxs, space_s]),
+            pictures_row,
+            videos_row,
+        ]
+        .padding([8, 0]);
+
+        if !self.status.is_installed {
+            content = content
+                .push(padded_control(divider::horizontal::default()).padding([space_xxs, space_s]))
+                .push(padded_control(text::caption(fl!("gsr-missing"))));
+        } else if !self.status.ui_running {
+            content = content
+                .push(padded_control(divider::horizontal::default()).padding([space_xxs, space_s]))
+                .push(menu_row(
+                    "media-playback-start-symbolic",
+                    fl!("start-gsr-ui"),
+                    Message::RunGsr(GsrAction::StartUi),
+                    space_xxs,
+                ));
+        }
+
+        if let Some(err) = &self.last_error {
+            content = content.push(padded_control(text::caption(err)));
+        }
+
+        self.core.applet.popup_container(content).into()
+    }
+
+    fn subscription(&self) -> Subscription<Self::Message> {
+        Subscription::run(status_subscription).map(Message::StatusUpdated)
+    }
+
+    fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
+        match message {
+            Message::TogglePopup => {
+                if let Some(p) = self.popup.take() {
+                    self.last_error = None;
+                    return surface::surface_task(surface::action::destroy_popup(p));
+                }
+
+                let Some(main_id) = self.core.main_window_id() else {
+                    return Task::none();
+                };
+
+                let open_task = surface::surface_task(surface::action::app_popup(
+                    |_| Default::default(),
+                    move |app: &mut AppModel| {
+                        let new_id = window::Id::unique();
+                        app.popup.replace(new_id);
+                        let mut popup_settings = app.core.applet.get_popup_settings(
+                            main_id,
+                            new_id,
+                            None,
+                            None,
+                            None,
+                        );
+                        popup_settings.positioner.size_limits = Limits::NONE
+                            .min_width(280.0)
+                            .max_width(360.0)
+                            .min_height(100.0)
+                            .max_height(1080.0);
+                        popup_settings
+                    },
+                    None,
+                ));
+
+                if runtime::use_host_bridge() {
+                    let refresh_task = Task::perform(poll_gsr_status_async(), |status| {
+                        cosmic::action::app(Message::StatusUpdated(status))
+                    });
+                    return Task::batch([open_task, refresh_task]);
+                } else {
+                    self.status = poll_gsr_status();
+                    return open_task;
+                }
+            }
+            Message::PopupClosed(id) => {
+                if self.popup.as_ref() == Some(&id) {
+                    self.popup = None;
+                    self.last_error = None;
+                }
+            }
+            Message::StatusUpdated(status) => {
+                self.status = status;
+            }
+            Message::RunGsr(action) => {
+                self.last_error = None;
+                let close_task = self.close_popup_task();
+                let action_task = Task::perform(perform_action(action), |res| {
+                    cosmic::action::app(Message::ActionFinished(res))
+                });
+                return Task::batch([close_task, action_task]);
+            }
+            Message::OpenFolder(folder) => {
+                self.last_error = None;
+                let close_task = self.close_popup_task();
+                let open_task = Task::perform(open_user_folder(folder), |res| {
+                    cosmic::action::app(Message::ActionFinished(res))
+                });
+                return Task::batch([close_task, open_task]);
+            }
+            Message::ActionFinished(res) => {
+                if let Err(err) = res {
+                    self.last_error = Some(err);
+                }
+                if runtime::use_host_bridge() {
+                    return Task::perform(poll_gsr_status_async(), |status| {
+                        cosmic::action::app(Message::StatusUpdated(status))
+                    });
+                }
+                self.status = poll_gsr_status();
+            }
+        }
+        Task::none()
+    }
+
+    fn style(&self) -> Option<cosmic::iced::theme::Style> {
+        Some(cosmic::applet::style())
+    }
+}
+
+impl AppModel {
+    fn close_popup_task(&mut self) -> Task<cosmic::Action<Message>> {
+        if let Some(p) = self.popup.take() {
+            surface::surface_task(surface::action::destroy_popup(p))
+        } else {
+            Task::none()
+        }
+    }
+}
+
+fn symbolic_icon(name: &str, size: u16) -> cosmic::widget::Icon {
+    icon::from_name(name).size(size).symbolic(true).icon()
+}
+
+fn menu_row<'a>(
+    icon_name: &'a str,
+    label: String,
+    on_press: Message,
+    spacing: u16,
+) -> cosmic::widget::Button<'a, Message> {
+    menu_button(
+        row![symbolic_icon(icon_name, 16), text::body(label)]
+            .spacing(spacing)
+            .align_y(Alignment::Center),
+    )
+    .on_press(on_press)
+}
