@@ -9,7 +9,7 @@ A native [COSMIC](https://system76.com/cosmic) panel applet that acts as a quick
 ## Features
 
 - **Panel Status Indicator:** Displays a crisp red recording dot on the top-right corner of the panel icon whenever recording is active—even when started externally via keyboard shortcuts, `gsr-ui`, or CLI (`gsr-ui-cli`).
-- **Frosted Glass COSMIC Popup:** Clean two-block dropdown menu built with `libcosmic` (`surface::action::app_popup`), with no hover tooltip cluttering the panel icon:
+- **COSMIC Popup:** Clean two-block dropdown menu built with `libcosmic` (`surface::action::app_popup`), with no hover tooltip cluttering the panel icon:
   - **Controls:**
     1. **Start / Stop recording** (`start-record` / `stop-record`) — updates dynamically based on live state.
     2. **Save replay** (`replay-save`) — visually muted when Instant Replay is inactive; clicking it in that state sends a desktop notification reminding you to enable Instant Replay in GPU Screen Recorder.
