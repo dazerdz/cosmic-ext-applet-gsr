@@ -2,7 +2,9 @@
 
 A native [COSMIC](https://system76.com/cosmic) panel applet that acts as a quick control bridge for **GPU Screen Recorder** (`gpu-screen-recorder-ui` / `gsr-ui-cli`).
 
-![Applet dropdown menu](resources/screenshots/menu-idle.png)
+![Applet dropdown menu in idle state](resources/screenshots/menu-idle.png)
+
+![Applet dropdown menu and red recording dot indicator](resources/screenshots/menu-recording.png)
 
 ## Features
 

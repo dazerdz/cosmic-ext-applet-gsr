@@ -30,11 +30,11 @@
   <screenshots>
     <screenshot type="default">
       <caption>Applet dropdown menu in idle state</caption>
-      <image type="source" width="1920" height="1200">https://raw.githubusercontent.com/dazerdz/cosmic-ext-applet-gsr/main/resources/screenshots/menu-idle.png</image>
+      <image type="source" width="1920" height="1080">https://raw.githubusercontent.com/dazerdz/cosmic-ext-applet-gsr/main/resources/screenshots/menu-idle.png</image>
     </screenshot>
     <screenshot>
       <caption>Applet dropdown menu and panel dot indicator while recording</caption>
-      <image type="source" width="1920" height="1200">https://raw.githubusercontent.com/dazerdz/cosmic-ext-applet-gsr/main/resources/screenshots/menu-recording.png</image>
+      <image type="source" width="1920" height="1080">https://raw.githubusercontent.com/dazerdz/cosmic-ext-applet-gsr/main/resources/screenshots/menu-recording.png</image>
     </screenshot>
   </screenshots>
   <releases>
