@@ -42,3 +42,8 @@ sudo just prefix=/usr/local install
 ```
 
 After installation, add **GPU Screen Recorder Applet** in **COSMIC Settings → Desktop → Panel → Configure applets**.
+
+## Acknowledgments
+
+This project was developed 100% with artificial intelligence (**Google Antigravity**) under continuous human supervision, direction, and testing.
+
