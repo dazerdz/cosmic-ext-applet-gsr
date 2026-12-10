@@ -31,9 +31,11 @@ MEDIA_EXTS = (
     ".flac",
 )
 O_PATH = 0o10000000
-POLL_INTERVAL_SEC = 0.5
-FULL_RESCAN_TICKS = 6
-BACKEND_REFRESH_TICKS = 20
+POLL_INTERVAL_ACTIVE_SEC = 0.5
+POLL_INTERVAL_UI_SEC = 1.0
+POLL_INTERVAL_IDLE_SEC = 2.0
+FULL_RESCAN_INTERVAL_SEC = 3.0
+BACKEND_CACHE_TTL_SEC = 10.0
 
 
 def is_exec(path):
@@ -52,10 +54,10 @@ def find_executable(name):
 
 
 def is_flatpak_installed(app_id=FLATPAK_ID):
-    if os.path.exists(f"/var/lib/flatpak/app/{app_id}"):
+    if os.path.exists(f"/var/lib/flatpak/app/{app_id}/current"):
         return True
     data_home = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
-    return os.path.exists(os.path.join(data_home, "flatpak", "app", app_id))
+    return os.path.exists(os.path.join(data_home, "flatpak", "app", app_id, "current"))
 
 
 def detect_backend():
@@ -181,14 +183,13 @@ def has_writable_recording_fd(pid, ro_dir):
 def classify_gsr_process(pid, args):
     has_replay, has_info, o_path, ro_dir = parse_args(args)
     if has_info:
-        return False
+        return False, False
     is_stream = o_path is not None and "://" in o_path
     is_image = o_path is not None and o_path.lower().endswith(IMAGE_EXTS)
     if has_replay or is_stream:
-        if ro_dir and has_writable_recording_fd(pid, ro_dir):
-            return True
-        return False
-    return not is_image and o_path is not None
+        rec = bool(ro_dir and has_writable_recording_fd(pid, ro_dir))
+        return rec, has_replay
+    return (not is_image and o_path is not None), False
 
 
 def inspect_pid(pid, uid):
@@ -201,7 +202,7 @@ def inspect_pid(pid, uid):
     except OSError:
         return None
     if comm == "gsr-ui":
-        return ("ui", False)
+        return ("ui", False, False)
     if comm.startswith("gpu-screen-rec"):
         try:
             with open(f"{pid_dir}/cmdline", "rb") as f:
@@ -211,38 +212,44 @@ def inspect_pid(pid, uid):
         args = [p.decode("utf-8", errors="replace") for p in raw.split(b"\x00") if p]
         if not args or os.path.basename(args[0]) != "gpu-screen-recorder":
             return None
-        return ("gsr", classify_gsr_process(pid, args))
-    return ("other", False)
+        rec, replay = classify_gsr_process(pid, args)
+        return ("gsr", rec, replay)
+    return ("other", False, False)
 
 
 def scan_proc_full(uid):
     ui_pids = []
     gsr_pids = []
     is_recording = False
+    replay_running = False
     try:
         entries = os.listdir("/proc")
     except OSError:
-        return ui_pids, gsr_pids, False
+        return ui_pids, gsr_pids, False, False
     for name in entries:
         if not name.isdigit():
             continue
         res = inspect_pid(name, uid)
         if not res:
             continue
-        kind, rec = res
+        kind, rec, replay = res
         if kind == "ui":
             ui_pids.append(name)
         elif kind == "gsr":
             gsr_pids.append(name)
             if rec:
                 is_recording = True
-    return ui_pids, gsr_pids, is_recording
+            if replay:
+                replay_running = True
+    return ui_pids, gsr_pids, is_recording, replay_running
 
 
 def check_cached_pids(uid, ui_pids, gsr_pids):
-    if not ui_pids and not gsr_pids:
+    # Without cached GSR PIDs, always perform a full scan so standalone recordings are not missed.
+    if not gsr_pids:
         return None
     is_recording = False
+    replay_running = False
     for pid in ui_pids:
         res = inspect_pid(pid, uid)
         if not res or res[0] != "ui":
@@ -253,11 +260,22 @@ def check_cached_pids(uid, ui_pids, gsr_pids):
             return None
         if res[1]:
             is_recording = True
-    return bool(ui_pids), is_recording
+        if res[2]:
+            replay_running = True
+    return bool(ui_pids), is_recording, replay_running
+
+
+def format_backend_line(backend):
+    if backend is None:
+        return "BACKEND none"
+    if backend[0] == "flatpak":
+        return "BACKEND flatpak"
+    return f"BACKEND native\t{backend[1]}\t{backend[2]}"
 
 
 def main():
-    if "--detect-backend" in sys.argv[1:]:
+    args = sys.argv[1:]
+    if "--detect-backend" in args:
         backend = detect_backend()
         if backend is None:
             return
@@ -269,39 +287,55 @@ def main():
         return
 
     uid = os.getuid()
-    once = "--once" in sys.argv[1:]
-    installed = has_backend()
+    once = "--once" in args
+    with_backend = "--with-backend" in args
+    backend = detect_backend()
+    last_backend_at = time.monotonic()
+    last_full_scan_at = 0.0
     last = None
-    ticks = 0
     ui_pids = []
     gsr_pids = []
+
     while True:
-        if ticks % BACKEND_REFRESH_TICKS == 0:
-            installed = has_backend()
+        now = time.monotonic()
+        if now - last_backend_at >= BACKEND_CACHE_TTL_SEC:
+            backend = detect_backend()
+            last_backend_at = now
+        installed = backend is not None
 
         fast = None
-        if not once and ticks % FULL_RESCAN_TICKS != 0:
+        if not once and (now - last_full_scan_at) < FULL_RESCAN_INTERVAL_SEC:
             fast = check_cached_pids(uid, ui_pids, gsr_pids)
 
         if fast is not None:
-            ui_running, is_recording = fast
+            ui_running, is_recording, replay_running = fast
         else:
-            ui_pids, gsr_pids, is_recording = scan_proc_full(uid)
+            last_full_scan_at = now
+            ui_pids, gsr_pids, is_recording, replay_running = scan_proc_full(uid)
             ui_running = bool(ui_pids)
 
         cur = (
-            int(installed or ui_running or is_recording),
+            int(installed or ui_running or is_recording or replay_running),
             int(ui_running),
             int(is_recording),
+            int(replay_running),
         )
         if cur != last or once:
-            sys.stdout.write(f"STATUS {cur[0]} {cur[1]} {cur[2]}\n")
+            sys.stdout.write(f"STATUS {cur[0]} {cur[1]} {cur[2]} {cur[3]}\n")
+            if once and with_backend:
+                sys.stdout.write(f"{format_backend_line(backend)}\n")
             sys.stdout.flush()
             last = cur
         if once:
             return
-        ticks += 1
-        time.sleep(POLL_INTERVAL_SEC)
+
+        if gsr_pids:
+            sleep_sec = POLL_INTERVAL_ACTIVE_SEC
+        elif ui_pids:
+            sleep_sec = POLL_INTERVAL_UI_SEC
+        else:
+            sleep_sec = POLL_INTERVAL_IDLE_SEC
+        time.sleep(sleep_sec)
 
 
 if __name__ == "__main__":

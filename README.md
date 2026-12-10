@@ -18,13 +18,16 @@ A native [COSMIC](https://system76.com/cosmic) panel applet that acts as a quick
   - **Folders (XDG portable for any user & language):**
     5. Pictures folder (`XDG_PICTURES_DIR`)
     6. Videos folder (`XDG_VIDEOS_DIR`)
-- **Native & Flatpak Support:** Automatically detects native `gsr-ui-cli` in `$PATH` or the Flathub Flatpak (`com.dec05eba.gpu_screen_recorder`), and works both natively and from inside a Flatpak sandbox via `flatpak-spawn --host`.
-- **Dual State Detection:** Combines instant D-Bus `StatusNotifierItem` signals (when tray icon is enabled) with `/proc` inspection (works even when `show_tray_icon` is disabled in `gsr-ui`, and accurately distinguishes Instant Replay background buffering from active recording).
+- **Native & Flatpak Support:** Automatically detects native `gsr-ui-cli` in `$PATH` or the Flathub Flatpak (`com.dec05eba.gpu_screen_recorder`), and works both natively and from inside a Flatpak sandbox via `flatpak-spawn --host` (requiring `org.freedesktop.Flatpak` D-Bus permission and `python3` on the host because GPU Screen Recorder does not expose a D-Bus control/status API).
+- **Live State Detection:**
+  - **Native mode:** Combines `inotify` watches on the recording output directory (`-ro`), filtered D-Bus `StatusNotifierItem` signals (when tray icon is enabled), and cached `/proc` + `fdinfo` inspection (works even when `show_tray_icon` is disabled in `gsr-ui`, and distinguishes Instant Replay background buffering from active recording).
+  - **Flatpak sandbox mode:** Runs an adaptive host-side `/proc` watcher via `flatpak-spawn --host --watch-bus` using `python3`.
 
 ## Requirements
 
 - COSMIC Desktop (`cosmic-panel`)
 - `gpu-screen-recorder` and `gpu-screen-recorder-ui` (`gsr-ui` / `gsr-ui-cli`), either native or via Flatpak (`com.dec05eba.gpu_screen_recorder`)
+- `python3` on the host system when running the applet itself as a Flatpak
 
 ## Build & Install
 

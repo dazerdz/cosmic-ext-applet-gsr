@@ -1,8 +1,24 @@
 use std::{
     env, fs,
     path::{Path, PathBuf},
+    process,
 };
 use xdgen::{App, Context, FluentString};
+
+fn write_if_changed_atomic(path: &Path, content: &str) {
+    if let Ok(existing) = fs::read_to_string(path)
+        && existing == content
+    {
+        return;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("xdgen.tmp");
+    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", process::id()));
+    fs::write(&tmp, content).unwrap();
+    fs::rename(&tmp, path).unwrap();
+}
 
 fn emit_rerun_recursive(path: &Path) {
     println!("cargo:rerun-if-changed={}", path.display());
@@ -49,6 +65,6 @@ fn main() {
 
     let output = resolve_target_dir().join("xdgen");
     fs::create_dir_all(&output).unwrap();
-    fs::write(output.join("app.desktop"), desktop_entry).unwrap();
-    fs::write(output.join("app.metainfo.xml"), metainfo).unwrap();
+    write_if_changed_atomic(&output.join("app.desktop"), &desktop_entry);
+    write_if_changed_atomic(&output.join("app.metainfo.xml"), &metainfo);
 }

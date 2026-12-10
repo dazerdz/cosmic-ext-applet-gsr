@@ -101,57 +101,92 @@ pub async fn open_user_folder(folder: UserFolder) -> Result<(), AppletError> {
 
     let mut path = resolve_folder_local(folder);
 
-    if !path.exists() {
+    if !is_dir_async(&path).await {
         // Only auto-create if the configured XDG dir sits directly inside $HOME.
         if dirs::home_dir().is_some_and(|home| path.parent() == Some(home.as_path())) {
             let _ = tokio::fs::create_dir_all(&path).await;
         }
-        if !path.exists() {
-            if let Some(home) = dirs::home_dir().filter(|h| h.exists()) {
+        if !is_dir_async(&path).await {
+            if let Some(home) = dirs::home_dir()
+                && is_dir_async(&home).await
+            {
                 path = home;
             } else {
-                return Err(AppletError::FolderFailed(format!(
-                    "Folder does not exist: {}",
-                    path.display()
-                )));
+                return Err(AppletError::FolderMissing(path.display().to_string()));
             }
         }
     }
 
-    let xdg_future = Command::new("xdg-open")
-        .arg(&path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-
-    match tokio::time::timeout(LAUNCH_TIMEOUT, xdg_future).await {
-        Ok(Ok(status)) if status.success() => return Ok(()),
-        // Timed out waiting on a file manager that stays attached to the foreground.
-        Err(_) => return Ok(()),
-        Ok(Ok(_)) | Ok(Err(_)) => {}
-    }
-
-    // Fallback to `gio open` if `xdg-open` is missing or returned a non-zero exit code.
+    // Prefer `gio open` first: it delegates over D-Bus/GLib and returns immediately on COSMIC,
+    // whereas `xdg-open` can stay attached to the foreground file manager process.
     let gio_future = Command::new("gio")
         .arg("open")
         .arg(&path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .stderr(Stdio::piped())
+        .output();
 
+    let mut gio_missing = false;
+    let mut gio_err_detail: Option<String> = None;
     match tokio::time::timeout(LAUNCH_TIMEOUT, gio_future).await {
-        Ok(Ok(status)) if status.success() => Ok(()),
-        Err(_) => Ok(()),
-        Ok(Ok(status)) => Err(AppletError::FolderFailed(format!(
-            "gio open exited with {status}"
-        ))),
-        Ok(Err(err)) => Err(AppletError::FolderFailed(format!(
-            "{}: {err}",
-            path.display()
-        ))),
+        Ok(Ok(out)) if out.status.success() => return Ok(()),
+        Ok(Ok(out)) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            gio_err_detail = Some(if stderr.is_empty() {
+                format!("gio open ({})", out.status)
+            } else {
+                stderr
+            });
+        }
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            gio_missing = true;
+        }
+        Ok(Err(err)) => {
+            gio_err_detail = Some(err.to_string());
+        }
+        Err(_) => return Ok(()),
     }
+
+    // Fallback to `xdg-open`, spawned detached so a foreground file manager does not stall the UI.
+    match Command::new("xdg-open")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            match child.try_wait() {
+                Ok(Some(status)) if !status.success() => {
+                    Err(AppletError::FolderFailed(gio_err_detail.unwrap_or_else(
+                        || format!("xdg-open ({status})"),
+                    )))
+                }
+                Ok(Some(_)) | Ok(None) => Ok(()),
+                Err(_) => Ok(()),
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if gio_missing {
+                Err(AppletError::FolderLauncherMissing)
+            } else {
+                Err(AppletError::FolderFailed(
+                    gio_err_detail.unwrap_or_else(|| err.to_string()),
+                ))
+            }
+        }
+        Err(err) => Err(AppletError::FolderFailed(
+            gio_err_detail.unwrap_or_else(|| err.to_string()),
+        )),
+    }
+}
+
+async fn is_dir_async(path: &std::path::Path) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|meta| meta.is_dir())
 }
 
 async fn open_folder_on_host(folder: UserFolder) -> Result<(), AppletError> {
@@ -171,18 +206,19 @@ async fn open_folder_on_host(folder: UserFolder) -> Result<(), AppletError> {
 
     let output = tokio::time::timeout(HOST_LAUNCH_TIMEOUT, future)
         .await
-        .map_err(|_| AppletError::FolderFailed("Host folder launcher timed out".to_string()))?
+        .map_err(|_| AppletError::FolderTimeout)?
         .map_err(|err| AppletError::FolderFailed(err.to_string()))?;
 
     if output.status.success() {
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if stderr.is_empty() {
-            Err(AppletError::FolderFailed(format!(
-                "Host folder launcher exited with {}",
-                output.status
-            )))
+        if stderr == "LAUNCHER_MISSING" || output.status.code() == Some(127) {
+            Err(AppletError::FolderLauncherMissing)
+        } else if let Some(missing_path) = stderr.strip_prefix("FOLDER_MISSING:") {
+            Err(AppletError::FolderMissing(missing_path.trim().to_string()))
+        } else if stderr.is_empty() {
+            Err(AppletError::FolderFailed(format!("{}", output.status)))
         } else {
             Err(AppletError::FolderFailed(stderr))
         }
@@ -192,6 +228,14 @@ async fn open_folder_on_host(folder: UserFolder) -> Result<(), AppletError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::symlink;
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn resolve_folders_non_empty() {
@@ -205,28 +249,59 @@ mod tests {
     fn host_folders_script_resolves_custom_user_dirs() {
         let temp_base =
             std::env::temp_dir().join(format!("cosmic_gsr_folders_test_{}", std::process::id()));
+        let _guard = TempDirGuard(temp_base.clone());
         let fake_home = temp_base.join("home");
         let xdg_cfg = temp_base.join("config");
-        let _ = std::fs::create_dir_all(&fake_home);
-        let _ = std::fs::create_dir_all(&xdg_cfg);
+        let fake_bin = temp_base.join("bin");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&xdg_cfg).unwrap();
+        std::fs::create_dir_all(&fake_bin).unwrap();
+
+        // Populate a controlled PATH without `xdg-user-dir` to exercise the fallback parser.
+        for tool in ["grep", "tail", "tr", "sed", "dirname", "mkdir"] {
+            for prefix in ["/usr/bin", "/bin"] {
+                let target = std::path::Path::new(prefix).join(tool);
+                if target.exists() {
+                    let _ = symlink(&target, fake_bin.join(tool));
+                    break;
+                }
+            }
+        }
+
         std::fs::write(
             xdg_cfg.join("user-dirs.dirs"),
-            "XDG_PICTURES_DIR=\"$HOME/Mis Fotos\"\nXDG_VIDEOS_DIR=\"${HOME}/Mis Videos\"\n",
+            "  XDG_PICTURES_DIR=\"$HOME/Mis Fotos\"\r\nXDG_VIDEOS_DIR=\"${HOME}/Mis Videos\"\n",
         )
         .unwrap();
 
-        let out_pics = std::process::Command::new("sh")
+        let out_pics = std::process::Command::new("/bin/sh")
             .args(["-c", HOST_FOLDERS_SH, "sh", "resolve", "PICTURES", "Pictures"])
             .env("HOME", &fake_home)
             .env("XDG_CONFIG_HOME", &xdg_cfg)
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", &fake_bin)
             .output()
             .unwrap();
 
-        let _ = std::fs::remove_dir_all(&temp_base);
-
         assert!(out_pics.status.success());
-        let resolved = String::from_utf8_lossy(&out_pics.stdout).trim().to_string();
-        assert!(!resolved.is_empty());
+        let resolved_pics = String::from_utf8_lossy(&out_pics.stdout).trim().to_string();
+        assert_eq!(
+            PathBuf::from(resolved_pics),
+            fake_home.join("Mis Fotos")
+        );
+
+        let out_vids = std::process::Command::new("/bin/sh")
+            .args(["-c", HOST_FOLDERS_SH, "sh", "resolve", "VIDEOS", "Videos"])
+            .env("HOME", &fake_home)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("PATH", &fake_bin)
+            .output()
+            .unwrap();
+
+        assert!(out_vids.status.success());
+        let resolved_vids = String::from_utf8_lossy(&out_vids.stdout).trim().to_string();
+        assert_eq!(
+            PathBuf::from(resolved_vids),
+            fake_home.join("Mis Videos")
+        );
     }
 }

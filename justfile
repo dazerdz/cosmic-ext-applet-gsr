@@ -37,20 +37,20 @@ run *args:
     env RUST_BACKTRACE=full cargo run --release {{args}}
 
 install:
-    install -Dm0755 {{ cargo-target-dir / 'release' / name }} {{bin-dst}}
-    install -Dm0644 {{ cargo-target-dir / 'xdgen' / 'app.desktop' }} {{desktop-dst}}
-    install -Dm0644 {{ cargo-target-dir / 'xdgen' / 'app.metainfo.xml' }} {{appdata-dst}}
-    install -Dm0644 resources/icon.svg {{icon-dst}}
-    install -Dm0644 resources/icon-symbolic.svg {{icon-symbolic-dst}}
+    install -Dm0755 "{{ cargo-target-dir / 'release' / name }}" "{{bin-dst}}"
+    install -Dm0644 "{{ cargo-target-dir / 'xdgen' / 'app.desktop' }}" "{{desktop-dst}}"
+    install -Dm0644 "{{ cargo-target-dir / 'xdgen' / 'app.metainfo.xml' }}" "{{appdata-dst}}"
+    install -Dm0644 resources/icon.svg "{{icon-dst}}"
+    install -Dm0644 resources/icon-symbolic.svg "{{icon-symbolic-dst}}"
 
 install-user: build-release
     COSMIC_GSR_SHARE_DIR="{{ data-home }}" {{just_executable()}} prefix="{{ env('HOME') / '.local' }}" install
-    sed -i "s|^Exec={{name}}|Exec={{ env('HOME') / '.local/bin' / name }}|" "{{ data-home / 'applications' / desktop }}"
+    EXEC_MATCH="Exec={{name}}" EXEC_REPL="Exec={{ env('HOME') / '.local/bin' / name }}" awk '{ print ($0 == ENVIRON["EXEC_MATCH"]) ? ENVIRON["EXEC_REPL"] : $0 }' "{{ data-home / 'applications' / desktop }}" > "{{ data-home / 'applications' / desktop }}.tmp" && mv "{{ data-home / 'applications' / desktop }}.tmp" "{{ data-home / 'applications' / desktop }}"
     -gtk-update-icon-cache -f -t "{{ data-home / 'icons/hicolor' }}" 2>/dev/null || true
     -update-desktop-database "{{ data-home / 'applications' }}" 2>/dev/null || true
 
 uninstall:
-    rm -f {{bin-dst}} {{desktop-dst}} {{appdata-dst}} {{icon-dst}} {{icon-symbolic-dst}}
+    rm -f "{{bin-dst}}" "{{desktop-dst}}" "{{appdata-dst}}" "{{icon-dst}}" "{{icon-symbolic-dst}}"
 
 uninstall-user:
     COSMIC_GSR_SHARE_DIR="{{ data-home }}" {{just_executable()}} prefix="{{ env('HOME') / '.local' }}" uninstall

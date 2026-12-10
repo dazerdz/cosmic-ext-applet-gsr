@@ -949,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "cosmic-ext-applet-gsr"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "dirs",
  "i18n-embed",
@@ -959,7 +959,7 @@ dependencies = [
  "rust-embed",
  "tokio",
  "xdgen",
- "zbus 5.19.0",
+ "zbus 6.6.0",
 ]
 
 [[package]]
@@ -6626,7 +6626,6 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_repr",
- "tokio",
  "tracing",
  "uds_windows",
  "uuid",

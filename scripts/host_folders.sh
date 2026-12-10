@@ -17,9 +17,10 @@ resolve_dir() {
   fi
   config_file="${XDG_CONFIG_HOME:-$HOME/.config}/user-dirs.dirs"
   if [ -z "$dir" ] && [ -f "$config_file" ]; then
-    line="$(grep -E "^XDG_${token}_DIR=" "$config_file" | tail -n 1 || true)"
+    line="$(grep -E "^[[:space:]]*XDG_${token}_DIR=" "$config_file" | tail -n 1 || true)"
     if [ -n "$line" ]; then
       val="${line#*=}"
+      val="$(printf '%s' "$val" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
       val="${val%\"}"
       val="${val#\"}"
       sub="${val#\$HOME}"
@@ -57,24 +58,27 @@ case "$mode" in
         if [ -d "$HOME" ]; then
           dir="$HOME"
         else
-          printf 'Folder does not exist: %s\n' "$dir" >&2
+          printf 'FOLDER_MISSING:%s\n' "$dir" >&2
           exit 1
         fi
       fi
     fi
-    if command -v xdg-open >/dev/null 2>&1; then
-      if xdg-open "$dir" </dev/null >/dev/null 2>&1; then
+    err_msg=""
+    if command -v gio >/dev/null 2>&1; then
+      if err_msg="$(gio open "$dir" </dev/null 2>&1 >/dev/null)"; then
         exit 0
       fi
     fi
-    if command -v gio >/dev/null 2>&1; then
-      if gio open "$dir" </dev/null >/dev/null 2>&1; then
-        exit 0
-      fi
+    if command -v xdg-open >/dev/null 2>&1; then
+      nohup xdg-open "$dir" </dev/null >/dev/null 2>&1 &
+      exit 0
+    fi
+    if [ -n "$err_msg" ]; then
+      printf '%s\n' "$err_msg" >&2
       exit 1
     fi
-    printf 'Neither xdg-open nor gio was found\n' >&2
-    exit 1
+    printf 'LAUNCHER_MISSING\n' >&2
+    exit 127
     ;;
   *)
     printf 'Unknown mode: %s\n' "$mode" >&2

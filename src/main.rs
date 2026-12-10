@@ -27,8 +27,7 @@ fn main() -> cosmic::iced::Result {
             return Ok(());
         }
         Some("--status") => {
-            let status = gsr::poll_gsr_status();
-            let backend = gsr::detect_backend();
+            let (status, backend) = gsr::probe_status_and_backend();
             let pics = folders::resolve_folder(folders::UserFolder::Pictures);
             let vids = folders::resolve_folder(folders::UserFolder::Videos);
             let sandbox = if runtime::in_flatpak() {
@@ -41,6 +40,10 @@ fn main() -> cosmic::iced::Result {
             println!("installed={}", status.is_installed);
             println!("ui_running={}", status.ui_running);
             println!("is_recording={}", status.is_recording);
+            println!("replay_running={}", status.replay_running);
+            if status.host_python_missing {
+                println!("host_python_missing=true");
+            }
             println!("backend={backend:?}");
             println!("pictures_dir={}", pics.display());
             println!("videos_dir={}", vids.display());

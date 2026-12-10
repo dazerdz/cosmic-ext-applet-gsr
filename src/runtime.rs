@@ -5,24 +5,26 @@
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::process::Command;
 
 static IN_FLATPAK: OnceLock<bool> = OnceLock::new();
+static USE_HOST_BRIDGE: OnceLock<bool> = OnceLock::new();
+const HOST_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Returns `true` when running inside a Flatpak sandbox (`/.flatpak-info` or `FLATPAK_ID`).
+/// Returns `true` when running inside a Flatpak sandbox (`/.flatpak-info`).
 #[must_use]
 pub fn in_flatpak() -> bool {
-    *IN_FLATPAK.get_or_init(|| {
-        Path::new("/.flatpak-info").exists() || std::env::var_os("FLATPAK_ID").is_some()
-    })
+    *IN_FLATPAK.get_or_init(|| Path::new("/.flatpak-info").exists())
 }
 
 /// Returns `true` when the applet should query/control GPU Screen Recorder through
 /// the host bridge (inside Flatpak, or when `COSMIC_GSR_FORCE_HOST_BRIDGE=1` is set for testing).
 #[must_use]
 pub fn use_host_bridge() -> bool {
-    in_flatpak()
-        || std::env::var_os("COSMIC_GSR_FORCE_HOST_BRIDGE").is_some_and(|v| v == "1")
+    *USE_HOST_BRIDGE.get_or_init(|| {
+        in_flatpak() || std::env::var_os("COSMIC_GSR_FORCE_HOST_BRIDGE").is_some_and(|v| v == "1")
+    })
 }
 
 fn should_use_flatpak_spawn() -> bool {
@@ -80,18 +82,21 @@ pub async fn spawn_host_detached(program: &str, args: &[&str]) -> Result<(), Str
     if should_use_flatpak_spawn() {
         let mut sh_args = Vec::with_capacity(args.len() + 3);
         sh_args.push(
-            "if ! command -v \"$1\" >/dev/null 2>&1 && [ ! -x \"$1\" ]; then exit 127; fi; nohup \"$@\" >/dev/null 2>&1 &",
+            "if ! command -v \"$1\" >/dev/null 2>&1 && { [ ! -f \"$1\" ] || [ ! -x \"$1\" ]; }; then exit 127; fi; nohup \"$@\" </dev/null >/dev/null 2>&1 &",
         );
         sh_args.push("sh");
         sh_args.push(program);
         sh_args.extend_from_slice(args);
 
-        let status = host_command("sh", &build_sh_c_args(&sh_args))
+        let future = host_command("sh", &build_sh_c_args(&sh_args))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .status();
+
+        let status = tokio::time::timeout(HOST_SPAWN_TIMEOUT, future)
             .await
+            .map_err(|_| format!("Timed out spawning {program} on host"))?
             .map_err(|err| format!("Failed to spawn {program} on host: {err}"))?;
 
         if status.success() {
@@ -100,12 +105,14 @@ pub async fn spawn_host_detached(program: &str, args: &[&str]) -> Result<(), Str
             Err(format!("Host launcher exited with {status}"))
         }
     } else {
-        Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .process_group(0);
+
+        cmd.spawn()
             .map(|_| ())
             .map_err(|err| format!("Failed to start {program}: {err}"))
     }

@@ -2,7 +2,7 @@
 Name=GPU Screen Recorder Applet
 Comment=Quick recording, replay, and screenshot controls for GPU Screen Recorder
 Type=Application
-Icon=io.github.dazerdz.CosmicExtAppletGsr-symbolic
+Icon=io.github.dazerdz.CosmicExtAppletGsr
 Exec=cosmic-ext-applet-gsr
 Terminal=false
 Categories=COSMIC;AudioVideo;Recorder;

@@ -27,6 +27,7 @@ const BACKEND_CACHE_TTL: Duration = Duration::from_secs(10);
 const FULL_SCAN_INTERVAL_WITH_RO: Duration = Duration::from_secs(3);
 const FULL_SCAN_INTERVAL_IDLE: Duration = Duration::from_millis(1500);
 const CLI_TIMEOUT: Duration = Duration::from_secs(5);
+const UI_START_DEADLINE: Duration = Duration::from_secs(6);
 const WATCHER_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
 const WATCHER_BACKOFF_MAX: Duration = Duration::from_secs(30);
 const SNI_RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
@@ -35,6 +36,7 @@ const HOST_WATCHER_PY: &str = include_str!("../scripts/host_watcher.py");
 
 static BACKEND_CACHE: OnceLock<Mutex<Option<(Instant, Option<GsrBackend>)>>> = OnceLock::new();
 static NATIVE_WATCHER_WAKEUP: OnceLock<Notify> = OnceLock::new();
+static PROCESS_IDENTITY: OnceLock<(u32, u32, Vec<u32>)> = OnceLock::new();
 
 fn native_wakeup() -> &'static Notify {
     NATIVE_WATCHER_WAKEUP.get_or_init(Notify::new)
@@ -47,6 +49,19 @@ pub fn notify_native_watcher() {
     }
 }
 
+fn schedule_native_followup_wakeups() {
+    if runtime::use_host_bridge() {
+        return;
+    }
+    notify_native_watcher();
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        notify_native_watcher();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        notify_native_watcher();
+    });
+}
+
 fn backend_cache() -> &'static Mutex<Option<(Instant, Option<GsrBackend>)>> {
     BACKEND_CACHE.get_or_init(|| Mutex::new(None))
 }
@@ -57,8 +72,29 @@ fn invalidate_backend_cache() {
     }
 }
 
+fn process_identity() -> &'static (u32, u32, Vec<u32>) {
+    PROCESS_IDENTITY.get_or_init(|| {
+        let meta = fs::metadata("/proc/self").ok();
+        let uid = meta.as_ref().map_or(0, MetadataExt::uid);
+        let gid = meta.as_ref().map_or(0, MetadataExt::gid);
+        let mut groups = Vec::new();
+        if let Ok(status) = fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Groups:") {
+                    groups = rest
+                        .split_whitespace()
+                        .filter_map(|g| g.parse::<u32>().ok())
+                        .collect();
+                    break;
+                }
+            }
+        }
+        (uid, gid, groups)
+    })
+}
+
 fn current_uid() -> u32 {
-    fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0)
+    process_identity().0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -66,6 +102,8 @@ pub struct GsrStatus {
     pub is_installed: bool,
     pub ui_running: bool,
     pub is_recording: bool,
+    pub replay_running: bool,
+    pub host_python_missing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,36 +124,44 @@ pub enum GsrAction {
     StartUi,
 }
 
-/// Locate a native `gsr-ui-cli` installation or a Flatpak installation of GPU Screen Recorder.
-/// When running inside a Flatpak sandbox, probes the host via `flatpak-spawn --host`.
-#[must_use]
-pub fn detect_backend() -> Option<GsrBackend> {
-    if runtime::use_host_bridge() {
-        detect_backend_host_sync()
-    } else {
-        detect_backend_native()
-    }
+enum HostProbeResult<T> {
+    Found(T),
+    NotFound,
+    PythonMissing,
 }
 
-async fn detect_backend_cached_async() -> Option<GsrBackend> {
+async fn detect_backend_cached_result() -> HostProbeResult<GsrBackend> {
     if let Ok(guard) = backend_cache().lock()
         && let Some((ts, ref cached)) = *guard
         && ts.elapsed() < BACKEND_CACHE_TTL
     {
-        return cached.clone();
+        return match cached {
+            Some(b) => HostProbeResult::Found(b.clone()),
+            None => HostProbeResult::NotFound,
+        };
     }
 
     let fresh = if runtime::use_host_bridge() {
         detect_backend_host_async().await
     } else {
-        tokio::task::spawn_blocking(detect_backend_native)
+        match tokio::task::spawn_blocking(detect_backend_native)
             .await
             .ok()
             .flatten()
+        {
+            Some(b) => HostProbeResult::Found(b),
+            None => HostProbeResult::NotFound,
+        }
     };
 
-    if let Ok(mut guard) = backend_cache().lock() {
-        *guard = Some((Instant::now(), fresh.clone()));
+    let cached_opt = match &fresh {
+        HostProbeResult::Found(b) => Some(b.clone()),
+        HostProbeResult::NotFound | HostProbeResult::PythonMissing => None,
+    };
+    if !matches!(fresh, HostProbeResult::PythonMissing)
+        && let Ok(mut guard) = backend_cache().lock()
+    {
+        *guard = Some((Instant::now(), cached_opt));
     }
     fresh
 }
@@ -133,31 +179,58 @@ fn detect_backend_native() -> Option<GsrBackend> {
     None
 }
 
-fn detect_backend_host_sync() -> Option<GsrBackend> {
-    let output = runtime::host_command_std("python3", &["-c", HOST_WATCHER_PY, "--detect-backend"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+fn is_python_missing_exit(output: &std::process::Output) -> bool {
+    if output.status.code() == Some(127) {
+        return true;
     }
-    parse_backend_probe(&String::from_utf8_lossy(&output.stdout))
+    let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+    stderr.contains("python3") && (stderr.contains("not found") || stderr.contains("no such file"))
 }
 
-async fn detect_backend_host_async() -> Option<GsrBackend> {
+fn detect_backend_host_sync() -> HostProbeResult<GsrBackend> {
+    let output = match runtime::host_command_std("python3", &["-c", HOST_WATCHER_PY, "--detect-backend"])
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return HostProbeResult::PythonMissing;
+        }
+        Err(_) => return HostProbeResult::NotFound,
+    };
+    if is_python_missing_exit(&output) {
+        return HostProbeResult::PythonMissing;
+    }
+    if !output.status.success() {
+        return HostProbeResult::NotFound;
+    }
+    match parse_backend_probe(&String::from_utf8_lossy(&output.stdout)) {
+        Some(b) => HostProbeResult::Found(b),
+        None => HostProbeResult::NotFound,
+    }
+}
+
+async fn detect_backend_host_async() -> HostProbeResult<GsrBackend> {
     let future = runtime::host_command("python3", &["-c", HOST_WATCHER_PY, "--detect-backend"])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .output();
-    let output = tokio::time::timeout(CLI_TIMEOUT, future)
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    let output = match tokio::time::timeout(CLI_TIMEOUT, future).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return HostProbeResult::PythonMissing;
+        }
+        _ => return HostProbeResult::NotFound,
+    };
+    if is_python_missing_exit(&output) {
+        return HostProbeResult::PythonMissing;
     }
-    parse_backend_probe(&String::from_utf8_lossy(&output.stdout))
+    if !output.status.success() {
+        return HostProbeResult::NotFound;
+    }
+    match parse_backend_probe(&String::from_utf8_lossy(&output.stdout)) {
+        Some(b) => HostProbeResult::Found(b),
+        None => HostProbeResult::NotFound,
+    }
 }
 
 fn parse_backend_probe(output: &str) -> Option<GsrBackend> {
@@ -196,88 +269,172 @@ fn find_executable(name: &str) -> Option<PathBuf> {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
-        .unwrap_or(false)
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let mode = meta.permissions().mode();
+    let (uid, gid, groups) = process_identity();
+    if *uid == 0 {
+        return (mode & 0o111) != 0;
+    }
+    if meta.uid() == *uid {
+        return (mode & 0o100) != 0;
+    }
+    if meta.gid() == *gid || groups.contains(&meta.gid()) {
+        return (mode & 0o010) != 0;
+    }
+    (mode & 0o001) != 0
 }
 
 fn is_flatpak_installed(app_id: &str) -> bool {
-    let system_dir = Path::new("/var/lib/flatpak/app").join(app_id);
-    if system_dir.exists() {
+    let system_current = Path::new("/var/lib/flatpak/app").join(app_id).join("current");
+    if system_current.exists() {
         return true;
     }
 
     let user_data = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".local/share")));
 
     user_data
-        .map(|dir| dir.join("flatpak/app").join(app_id).exists())
+        .map(|dir| dir.join("flatpak/app").join(app_id).join("current").exists())
         .unwrap_or(false)
 }
 
-/// Inspect `/proc` for active `gsr-ui` and `gpu-screen-recorder` processes owned by the current UID.
-/// In Flatpak sandbox mode, runs a single shot of the host monitor via `flatpak-spawn --host`.
+/// Probe both `GsrStatus` and `GsrBackend` in a single pass (used by `--status`).
 #[must_use]
-pub fn poll_gsr_status() -> GsrStatus {
+pub fn probe_status_and_backend() -> (GsrStatus, Option<GsrBackend>) {
     if runtime::use_host_bridge() {
-        return poll_gsr_status_host_sync();
+        return probe_status_and_backend_host_sync();
     }
+    let backend = detect_backend_native();
     let mut scanner = NativeProcScanner::new();
-    scanner.poll(true).0
+    let (status, _) = scanner.poll(true, false);
+    (status, backend)
 }
 
-/// Async version of `poll_gsr_status` safe to call from UI tasks without blocking the executor.
+/// Async version of `probe_status_and_backend` safe to call from UI tasks without blocking the executor.
 pub async fn poll_gsr_status_async() -> GsrStatus {
     if runtime::use_host_bridge() {
         let future = runtime::host_command("python3", &["-c", HOST_WATCHER_PY, "--once"])
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
             .output();
 
-        if let Ok(Ok(out)) = tokio::time::timeout(CLI_TIMEOUT, future).await
-            && out.status.success()
-            && let Some(parsed) = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .find_map(parse_status_line)
-        {
-            return parsed;
+        match tokio::time::timeout(CLI_TIMEOUT, future).await {
+            Ok(Ok(out)) => {
+                if is_python_missing_exit(&out) {
+                    return GsrStatus {
+                        host_python_missing: true,
+                        ..Default::default()
+                    };
+                }
+                if out.status.success()
+                    && let Some(parsed) = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .find_map(parse_status_line)
+                {
+                    return parsed;
+                }
+            }
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return GsrStatus {
+                    host_python_missing: true,
+                    ..Default::default()
+                };
+            }
+            _ => {}
         }
 
-        GsrStatus {
-            is_installed: detect_backend_cached_async().await.is_some(),
-            ui_running: false,
-            is_recording: false,
+        match detect_backend_cached_result().await {
+            HostProbeResult::Found(_) => GsrStatus {
+                is_installed: true,
+                ..Default::default()
+            },
+            HostProbeResult::NotFound => GsrStatus::default(),
+            HostProbeResult::PythonMissing => GsrStatus {
+                host_python_missing: true,
+                ..Default::default()
+            },
         }
     } else {
         tokio::task::spawn_blocking(|| {
             let mut scanner = NativeProcScanner::new();
-            scanner.poll(true).0
+            scanner.poll(true, false).0
         })
         .await
         .unwrap_or_default()
     }
 }
 
-fn poll_gsr_status_host_sync() -> GsrStatus {
-    let output = runtime::host_command_std("python3", &["-c", HOST_WATCHER_PY, "--once"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
+fn probe_status_and_backend_host_sync() -> (GsrStatus, Option<GsrBackend>) {
+    let output = runtime::host_command_std(
+        "python3",
+        &["-c", HOST_WATCHER_PY, "--once", "--with-backend"],
+    )
+    .stdin(Stdio::null())
+    .output();
 
-    if let Ok(out) = output
-        && out.status.success()
-        && let Some(parsed) = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .find_map(parse_status_line)
-    {
-        return parsed;
+    match output {
+        Ok(out) => {
+            if is_python_missing_exit(&out) {
+                return (
+                    GsrStatus {
+                        host_python_missing: true,
+                        ..Default::default()
+                    },
+                    None,
+                );
+            }
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let status = text.lines().find_map(parse_status_line);
+                let backend = text.lines().find_map(parse_backend_line).flatten();
+                if let Some(status) = status {
+                    return (status, backend);
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (
+                GsrStatus {
+                    host_python_missing: true,
+                    ..Default::default()
+                },
+                None,
+            );
+        }
+        Err(_) => {}
     }
 
-    GsrStatus {
-        is_installed: detect_backend_host_sync().is_some(),
-        ui_running: false,
-        is_recording: false,
+    match detect_backend_host_sync() {
+        HostProbeResult::Found(b) => (
+            GsrStatus {
+                is_installed: true,
+                ..Default::default()
+            },
+            Some(b),
+        ),
+        HostProbeResult::NotFound => (GsrStatus::default(), None),
+        HostProbeResult::PythonMissing => (
+            GsrStatus {
+                host_python_missing: true,
+                ..Default::default()
+            },
+            None,
+        ),
+    }
+}
+
+fn parse_backend_line(line: &str) -> Option<Option<GsrBackend>> {
+    let rest = line.strip_prefix("BACKEND ")?;
+    if rest.trim() == "none" {
+        Some(None)
+    } else {
+        Some(parse_backend_probe(rest))
     }
 }
 
@@ -306,7 +463,7 @@ impl NativeProcScanner {
         }
     }
 
-    fn poll(&mut self, force_full: bool) -> (GsrStatus, Option<PathBuf>) {
+    fn poll(&mut self, force_full: bool, ro_watch_active: bool) -> (GsrStatus, Option<PathBuf>) {
         if force_full
             || self
                 .last_backend_check
@@ -316,23 +473,30 @@ impl NativeProcScanner {
             self.last_backend_check = Some(Instant::now());
         }
 
-        let rescan_interval = if !self.gsr_pids.is_empty() || self.active_ro_dir.is_some() {
-            FULL_SCAN_INTERVAL_WITH_RO
-        } else {
-            FULL_SCAN_INTERVAL_IDLE
-        };
+        let rescan_interval =
+            if ro_watch_active && (!self.gsr_pids.is_empty() || self.active_ro_dir.is_some()) {
+                FULL_SCAN_INTERVAL_WITH_RO
+            } else {
+                FULL_SCAN_INTERVAL_IDLE
+            };
 
         if !force_full
             && self
                 .last_full_scan
                 .is_some_and(|t| t.elapsed() < rescan_interval)
-            && let Some((ui_running, is_recording, ro_dir)) = self.poll_cached_pids()
+            && let Some((ui_running, is_recording, replay_running, ro_dir)) =
+                self.poll_cached_pids()
         {
             self.active_ro_dir = ro_dir.clone();
             let status = GsrStatus {
-                is_installed: self.backend_installed || ui_running || is_recording,
+                is_installed: self.backend_installed
+                    || ui_running
+                    || is_recording
+                    || replay_running,
                 ui_running,
                 is_recording,
+                replay_running,
+                host_python_missing: false,
             };
             return (status, ro_dir);
         }
@@ -340,7 +504,13 @@ impl NativeProcScanner {
         self.full_scan()
     }
 
-    fn poll_cached_pids(&self) -> Option<(bool, bool, Option<PathBuf>)> {
+    fn poll_cached_pids(&self) -> Option<(bool, bool, bool, Option<PathBuf>)> {
+        // Without cached GSR PIDs, always perform a full scan so standalone recordings
+        // spawned while `gsr-ui` is running are detected without waiting 3s.
+        if self.gsr_pids.is_empty() {
+            return None;
+        }
+
         let ui_running = match self.ui_pid {
             Some(pid) => match inspect_pid(pid, self.uid) {
                 Some(ProcRole::Ui) => true,
@@ -350,16 +520,21 @@ impl NativeProcScanner {
         };
 
         let mut is_recording = false;
+        let mut replay_running = false;
         let mut ro_dir = None;
 
         for &pid in &self.gsr_pids {
             match inspect_pid(pid, self.uid) {
                 Some(ProcRole::Gsr {
                     recording,
+                    replay,
                     ro_dir: proc_ro,
                 }) => {
                     if recording {
                         is_recording = true;
+                    }
+                    if replay {
+                        replay_running = true;
                     }
                     if ro_dir.is_none() {
                         ro_dir = proc_ro;
@@ -369,13 +544,16 @@ impl NativeProcScanner {
             }
         }
 
-        Some((ui_running, is_recording, ro_dir))
+        Some((ui_running, is_recording, replay_running, ro_dir))
     }
 
     fn full_scan(&mut self) -> (GsrStatus, Option<PathBuf>) {
+        // Record scan start before iterating /proc to avoid timer aliasing skipping ticks.
+        let scan_started = Instant::now();
         let mut ui_pid = None;
         let mut gsr_pids = Vec::new();
         let mut is_recording = false;
+        let mut replay_running = false;
         let mut ro_dir = None;
 
         if let Ok(entries) = fs::read_dir("/proc") {
@@ -397,11 +575,15 @@ impl NativeProcScanner {
                     }
                     Some(ProcRole::Gsr {
                         recording,
+                        replay,
                         ro_dir: proc_ro,
                     }) => {
                         gsr_pids.push(pid);
                         if recording {
                             is_recording = true;
+                        }
+                        if replay {
+                            replay_running = true;
                         }
                         if ro_dir.is_none() {
                             ro_dir = proc_ro;
@@ -415,13 +597,15 @@ impl NativeProcScanner {
         self.ui_pid = ui_pid;
         self.gsr_pids = gsr_pids;
         self.active_ro_dir = ro_dir.clone();
-        self.last_full_scan = Some(Instant::now());
+        self.last_full_scan = Some(scan_started);
 
         let ui_running = ui_pid.is_some();
         let status = GsrStatus {
-            is_installed: self.backend_installed || ui_running || is_recording,
+            is_installed: self.backend_installed || ui_running || is_recording || replay_running,
             ui_running,
             is_recording,
+            replay_running,
+            host_python_missing: false,
         };
         (status, ro_dir)
     }
@@ -431,6 +615,7 @@ enum ProcRole {
     Ui,
     Gsr {
         recording: bool,
+        replay: bool,
         ro_dir: Option<PathBuf>,
     },
 }
@@ -460,8 +645,12 @@ fn inspect_pid(pid: u32, current_uid: u32) -> Option<ProcRole> {
         if is_gsr_bin {
             let parsed = parse_gsr_args(&args);
             let ro_dir = parsed.ro_dir.as_deref().map(PathBuf::from);
-            let recording = classify_parsed_gsr(&parsed, pid);
-            return Some(ProcRole::Gsr { recording, ro_dir });
+            let (recording, replay) = classify_parsed_gsr(&parsed, pid);
+            return Some(ProcRole::Gsr {
+                recording,
+                replay,
+                ro_dir,
+            });
         }
     }
 
@@ -557,12 +746,12 @@ fn is_portal_doc_dir(path: &Path) -> bool {
 #[cfg(test)]
 fn classify_gsr_recording(args: &[String], pid: u32) -> bool {
     let parsed = parse_gsr_args(args);
-    classify_parsed_gsr(&parsed, pid)
+    classify_parsed_gsr(&parsed, pid).0
 }
 
-fn classify_parsed_gsr(parsed: &ParsedGsrArgs, pid: u32) -> bool {
+fn classify_parsed_gsr(parsed: &ParsedGsrArgs, pid: u32) -> (bool, bool) {
     if parsed.has_info_flag {
-        return false;
+        return (false, false);
     }
 
     let is_stream = parsed
@@ -574,14 +763,15 @@ fn classify_parsed_gsr(parsed: &ParsedGsrArgs, pid: u32) -> bool {
     if parsed.has_replay || is_stream {
         // In replay or streaming mode, `gpu-screen-recorder` keeps running even when idle.
         // Active regular recording is signaled by an open writable FD inside `-ro <dir>`.
-        let Some(ro_dir) = parsed.ro_dir.as_deref() else {
-            return false;
-        };
-        return has_writable_recording_fd(pid, Path::new(ro_dir));
+        let recording = parsed
+            .ro_dir
+            .as_deref()
+            .is_some_and(|ro_dir| has_writable_recording_fd(pid, Path::new(ro_dir)));
+        return (recording, parsed.has_replay);
     }
 
     // Standalone regular recording process (spawned only while recording).
-    !is_image && parsed.o_path.is_some()
+    (!is_image && parsed.o_path.is_some(), false)
 }
 
 fn is_recording_fd_target(raw_target: &str, ro_dir: &Path, ro_canonical: &Path) -> bool {
@@ -689,10 +879,13 @@ fn parse_status_line(line: &str) -> Option<GsrStatus> {
     let installed = parts.next()? == "1";
     let ui_running = parts.next()? == "1";
     let is_recording = parts.next()? == "1";
+    let replay_running = parts.next().is_some_and(|flag| flag == "1");
     Some(GsrStatus {
         is_installed: installed,
         ui_running,
         is_recording,
+        replay_running,
+        host_python_missing: false,
     })
 }
 
@@ -715,6 +908,7 @@ pub fn status_subscription() -> impl futures::Stream<Item = GsrStatus> {
 struct RoDirectoryWatcher {
     watcher: Option<RecommendedWatcher>,
     watched_dir: Option<PathBuf>,
+    failed_dir: Option<PathBuf>,
 }
 
 impl RoDirectoryWatcher {
@@ -731,25 +925,47 @@ impl RoDirectoryWatcher {
         Self {
             watcher,
             watched_dir: None,
+            failed_dir: None,
         }
     }
 
-    fn sync_dir(&mut self, next_dir: Option<&PathBuf>) {
+    fn is_active(&self) -> bool {
+        self.watched_dir.is_some()
+    }
+
+    fn sync_dir(&mut self, next_dir: Option<&PathBuf>) -> bool {
         if self.watched_dir.as_ref() == next_dir {
-            return;
+            return self.is_active();
         }
+        if let Some(dir) = next_dir
+            && self.failed_dir.as_ref() == Some(dir)
+            && self.watched_dir.is_none()
+        {
+            return false;
+        }
+
         let Some(watcher) = self.watcher.as_mut() else {
-            return;
+            return false;
         };
+
         if let Some(prev) = self.watched_dir.take() {
             let _ = watcher.unwatch(&prev);
         }
-        if let Some(dir) = next_dir
-            && dir.is_dir()
-            && watcher.watch(dir, RecursiveMode::Recursive).is_ok()
-        {
-            self.watched_dir = Some(dir.clone());
+        self.failed_dir = None;
+
+        if let Some(dir) = next_dir {
+            if is_portal_doc_dir(dir) || !dir.is_dir() {
+                self.failed_dir = Some(dir.clone());
+                return false;
+            }
+            if watcher.watch(dir, RecursiveMode::Recursive).is_ok() {
+                self.watched_dir = Some(dir.clone());
+            } else {
+                self.failed_dir = Some(dir.clone());
+            }
         }
+
+        self.is_active()
     }
 }
 
@@ -766,10 +982,9 @@ fn is_relevant_ro_event(kind: &EventKind) -> bool {
 async fn run_native_watcher_loop(sender: &mut futures::channel::mpsc::Sender<GsrStatus>) {
     let scanner = Arc::new(Mutex::new(NativeProcScanner::new()));
     let (ro_tx, mut ro_rx) = tokio::sync::mpsc::channel::<()>(8);
-    let mut ro_watcher = RoDirectoryWatcher::new(ro_tx);
+    let ro_watcher = Arc::new(Mutex::new(RoDirectoryWatcher::new(ro_tx)));
 
-    let (mut last, initial_ro) = poll_scanner_blocking(&scanner, true).await;
-    ro_watcher.sync_dir(initial_ro.as_ref());
+    let mut last = poll_scanner_and_sync_ro(&scanner, &ro_watcher, true).await;
     if sender.send(last).await.is_err() {
         return;
     }
@@ -778,7 +993,8 @@ async fn run_native_watcher_loop(sender: &mut futures::channel::mpsc::Sender<Gsr
     let mut ignored_sni_senders: HashSet<String> = HashSet::new();
     let mut next_sni_reconnect = Instant::now() + SNI_RECONNECT_BACKOFF;
 
-    let mut ticker = tokio::time::interval(FULL_SCAN_INTERVAL_IDLE);
+    let start_at = tokio::time::Instant::now() + FULL_SCAN_INTERVAL_IDLE;
+    let mut ticker = tokio::time::interval_at(start_at, FULL_SCAN_INTERVAL_IDLE);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -830,8 +1046,7 @@ async fn run_native_watcher_loop(sender: &mut futures::channel::mpsc::Sender<Gsr
             }
         }
 
-        let (current, ro_dir) = poll_scanner_blocking(&scanner, force_full).await;
-        ro_watcher.sync_dir(ro_dir.as_ref());
+        let current = poll_scanner_and_sync_ro(&scanner, &ro_watcher, force_full).await;
 
         if current != last {
             last = current;
@@ -842,16 +1057,24 @@ async fn run_native_watcher_loop(sender: &mut futures::channel::mpsc::Sender<Gsr
     }
 }
 
-async fn poll_scanner_blocking(
+async fn poll_scanner_and_sync_ro(
     scanner: &Arc<Mutex<NativeProcScanner>>,
+    ro_watcher: &Arc<Mutex<RoDirectoryWatcher>>,
     force_full: bool,
-) -> (GsrStatus, Option<PathBuf>) {
+) -> GsrStatus {
     let scanner = Arc::clone(scanner);
+    let ro_watcher = Arc::clone(ro_watcher);
     tokio::task::spawn_blocking(move || {
-        scanner
+        let mut ro_guard = ro_watcher.lock().ok();
+        let ro_active = ro_guard.as_ref().is_some_and(|w| w.is_active());
+        let (status, ro_dir) = scanner
             .lock()
-            .map(|mut guard| guard.poll(force_full))
-            .unwrap_or_default()
+            .map(|mut guard| guard.poll(force_full, ro_active))
+            .unwrap_or_default();
+        if let Some(ref mut w) = ro_guard {
+            w.sync_dir(ro_dir.as_ref());
+        }
+        status
     })
     .await
     .unwrap_or_default()
@@ -864,6 +1087,7 @@ async fn run_host_watcher_loop(sender: &mut futures::channel::mpsc::Sender<GsrSt
     loop {
         let started_at = Instant::now();
         let mut received_valid_status = false;
+        let mut python_missing = false;
 
         let child_res = runtime::host_watch_command("python3", &["-u", "-c", HOST_WATCHER_PY])
             .stdin(Stdio::null())
@@ -903,6 +1127,18 @@ async fn run_host_watcher_loop(sender: &mut futures::channel::mpsc::Sender<GsrSt
                     Some(handle) => handle.await.unwrap_or_default(),
                     None => String::new(),
                 };
+                if let Ok(exit_status) = status
+                    && exit_status.code() == Some(127)
+                {
+                    python_missing = true;
+                } else {
+                    let lower = stderr_msg.to_ascii_lowercase();
+                    if lower.contains("python3")
+                        && (lower.contains("not found") || lower.contains("no such file"))
+                    {
+                        python_missing = true;
+                    }
+                }
                 if !stderr_msg.is_empty() {
                     eprintln!("cosmic-ext-applet-gsr: host watcher stderr: {stderr_msg}");
                 } else if let Ok(exit_status) = status
@@ -912,7 +1148,23 @@ async fn run_host_watcher_loop(sender: &mut futures::channel::mpsc::Sender<GsrSt
                 }
             }
             Err(err) => {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    python_missing = true;
+                }
                 eprintln!("cosmic-ext-applet-gsr: host watcher failed to start: {err}");
+            }
+        }
+
+        if python_missing {
+            let err_status = GsrStatus {
+                host_python_missing: true,
+                ..Default::default()
+            };
+            if last != Some(err_status) {
+                last = Some(err_status);
+                if sender.send(err_status).await.is_err() {
+                    return;
+                }
             }
         }
 
@@ -931,10 +1183,9 @@ async fn connect_sni_wakeup_stream() -> Option<(zbus::Connection, zbus::MessageS
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .interface("org.kde.StatusNotifierItem")
-        .ok()?
         .member("NewIcon")
-        .ok()?
-        .build();
+        .build()
+        .ok()?;
     let stream = zbus::MessageStream::for_match_rule(rule, &conn, None)
         .await
         .ok()?;
@@ -962,6 +1213,14 @@ fn drain_sni_stream(stream: &mut Option<(zbus::Connection, zbus::MessageStream)>
 
 use futures::FutureExt;
 
+fn is_gsr_sni_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.contains("gsr")
+        || lower.contains("gpu-screen-recorder")
+        || lower.contains("gpu_screen_recorder")
+        || lower.contains("gpu screen recorder")
+}
+
 async fn should_ignore_sni_sender(
     conn: &zbus::Connection,
     sender: &str,
@@ -985,18 +1244,15 @@ async fn should_ignore_sni_sender(
     .await;
 
     if let Ok(Ok(msg)) = reply
-        && let Ok(val) = msg.body().deserialize::<zbus::zvariant::OwnedValue>()
+        && let Ok(val) = msg.body().deserialize::<zbus::OwnedVariant>()
         && let Ok(id_str) = <&str>::try_from(&val)
+        && !is_gsr_sni_id(id_str)
     {
-        let lower = id_str.to_ascii_lowercase();
-        let is_gsr = lower.contains("gsr") || lower.contains("gpu-screen-recorder");
-        if !is_gsr {
-            if ignored_senders.len() >= 64 {
-                ignored_senders.clear();
-            }
-            ignored_senders.insert(sender.to_string());
-            return true;
+        if ignored_senders.len() >= 64 {
+            ignored_senders.clear();
         }
+        ignored_senders.insert(sender.to_string());
+        return true;
     }
 
     false
@@ -1004,13 +1260,18 @@ async fn should_ignore_sni_sender(
 
 /// Run an action against `gsr-ui-cli`.
 pub async fn perform_action(action: GsrAction) -> Result<(), AppletError> {
-    let Some(backend) = detect_backend_cached_async().await else {
-        return Err(AppletError::GsrMissing);
+    let backend = match detect_backend_cached_result().await {
+        HostProbeResult::Found(backend) => backend,
+        HostProbeResult::NotFound => return Err(AppletError::GsrMissing),
+        HostProbeResult::PythonMissing => return Err(AppletError::HostPythonMissing),
     };
 
     if matches!(action, GsrAction::StartUi) {
-        ensure_ui_running(&backend, true).await?;
-        notify_native_watcher();
+        if let Err(err) = ensure_ui_running(&backend, true).await {
+            invalidate_backend_cache();
+            return Err(err);
+        }
+        schedule_native_followup_wakeups();
         return Ok(());
     }
 
@@ -1038,13 +1299,13 @@ pub async fn perform_action(action: GsrAction) -> Result<(), AppletError> {
 
     match run_cli(&backend, cli_cmd).await {
         Ok(()) => {
-            notify_native_watcher();
+            schedule_native_followup_wakeups();
             Ok(())
         }
         Err(first_err) => {
-            if is_cli_running(&backend).await {
+            if is_cli_running(&backend, CLI_TIMEOUT).await {
                 invalidate_backend_cache();
-                return Err(AppletError::CommandFailed(first_err));
+                return Err(first_err.into_applet_error());
             }
 
             if matches!(
@@ -1057,31 +1318,34 @@ pub async fn perform_action(action: GsrAction) -> Result<(), AppletError> {
                 return Err(AppletError::GsrUiNotRunning);
             }
 
-            ensure_ui_running(&backend, false).await?;
+            if let Err(err) = ensure_ui_running(&backend, false).await {
+                invalidate_backend_cache();
+                return Err(err);
+            }
             if let Err(retry_err) = run_cli(&backend, cli_cmd).await {
                 invalidate_backend_cache();
-                return Err(AppletError::CommandFailed(retry_err));
+                return Err(retry_err.into_applet_error());
             }
-            notify_native_watcher();
+            schedule_native_followup_wakeups();
             Ok(())
         }
     }
 }
 
-async fn is_cli_running(backend: &GsrBackend) -> bool {
+async fn is_cli_running(backend: &GsrBackend, timeout: Duration) -> bool {
     let mut cmd = build_cli_command(backend, "status");
     let future = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    tokio::time::timeout(CLI_TIMEOUT, future)
+    tokio::time::timeout(timeout, future)
         .await
         .is_ok_and(|res| res.is_ok_and(|s| s.success()))
 }
 
 async fn ensure_ui_running(backend: &GsrBackend, check_first: bool) -> Result<(), AppletError> {
-    if check_first && is_cli_running(backend).await {
+    if check_first && is_cli_running(backend, CLI_TIMEOUT).await {
         return Ok(());
     }
 
@@ -1093,29 +1357,73 @@ async fn ensure_ui_running(backend: &GsrBackend, check_first: bool) -> Result<()
                 .map_err(AppletError::CommandFailed)?;
         }
         GsrBackend::Flatpak => {
-            runtime::spawn_host_detached("flatpak", &["run", FLATPAK_APP_ID, "launch-daemon"])
-                .await
-                .map_err(AppletError::CommandFailed)?;
+            runtime::spawn_host_detached(
+                "flatpak",
+                &["run", "--command=gsr-ui", FLATPAK_APP_ID, "launch-daemon"],
+            )
+            .await
+            .map_err(AppletError::CommandFailed)?;
         }
     }
 
-    for _ in 0..25 {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        if is_cli_running(backend).await {
+    let deadline = Instant::now() + UI_START_DEADLINE;
+    let mut attempt = 0u32;
+    let base_step_ms = if matches!(backend, GsrBackend::Flatpak) {
+        300
+    } else {
+        150
+    };
+
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let step_ms = match attempt {
+            0..=3 => base_step_ms,
+            4..=8 => base_step_ms + 150,
+            _ => 400,
+        };
+        tokio::time::sleep(remaining.min(Duration::from_millis(step_ms))).await;
+
+        let Some(probe_budget) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if probe_budget.is_zero() {
+            break;
+        }
+        if is_cli_running(backend, probe_budget.min(CLI_TIMEOUT)).await {
             return Ok(());
         }
+        attempt += 1;
     }
 
     Err(AppletError::GsrStartTimeout)
 }
 
-async fn run_cli(backend: &GsrBackend, subcommand: &str) -> Result<(), String> {
+enum CliError {
+    Timeout,
+    Failed(String),
+}
+
+impl CliError {
+    fn into_applet_error(self) -> AppletError {
+        match self {
+            Self::Timeout => AppletError::CommandTimeout,
+            Self::Failed(detail) => AppletError::CommandFailed(detail),
+        }
+    }
+}
+
+async fn run_cli(backend: &GsrBackend, subcommand: &str) -> Result<(), CliError> {
     let mut cmd = build_cli_command(backend, subcommand);
     let future = cmd.stdin(Stdio::null()).output();
     let output = tokio::time::timeout(CLI_TIMEOUT, future)
         .await
-        .map_err(|_| format!("gsr-ui-cli {subcommand} timed out"))?
-        .map_err(|err| format!("Failed to run gsr-ui-cli {subcommand}: {err}"))?;
+        .map_err(|_| CliError::Timeout)?
+        .map_err(|err| CliError::Failed(format!("gsr-ui-cli {subcommand}: {err}")))?;
 
     if output.status.success() {
         Ok(())
@@ -1129,7 +1437,7 @@ async fn run_cli(backend: &GsrBackend, subcommand: &str) -> Result<(), String> {
         } else {
             format!("exit code {}", output.status)
         };
-        Err(detail)
+        Err(CliError::Failed(detail))
     }
 }
 
@@ -1300,14 +1608,28 @@ mod tests {
                 is_installed: true,
                 ui_running: true,
                 is_recording: false,
+                replay_running: false,
+                host_python_missing: false,
             })
         );
         assert_eq!(
-            parse_status_line("STATUS 1 1 1"),
+            parse_status_line("STATUS 1 1 1 1"),
             Some(GsrStatus {
                 is_installed: true,
                 ui_running: true,
                 is_recording: true,
+                replay_running: true,
+                host_python_missing: false,
+            })
+        );
+        assert_eq!(
+            parse_status_line("STATUS 1 1 0 1"),
+            Some(GsrStatus {
+                is_installed: true,
+                ui_running: true,
+                is_recording: false,
+                replay_running: true,
+                host_python_missing: false,
             })
         );
         assert_eq!(parse_status_line("GARBAGE"), None);
@@ -1327,17 +1649,71 @@ mod tests {
     }
 
     #[test]
+    fn sni_id_filter_matches_gsr_variants() {
+        assert!(is_gsr_sni_id("gpu-screen-recorder-ui"));
+        assert!(is_gsr_sni_id("com.dec05eba.gpu_screen_recorder"));
+        assert!(is_gsr_sni_id("GPU Screen Recorder"));
+        assert!(is_gsr_sni_id("gsr-ui"));
+        assert!(!is_gsr_sni_id("vesktop"));
+        assert!(!is_gsr_sni_id("nm-applet"));
+        assert!(!is_gsr_sni_id("steam"));
+    }
+
+    #[test]
+    fn scanner_does_not_use_cached_pids_when_gsr_pids_empty() {
+        let mut scanner = NativeProcScanner::new();
+        assert!(scanner.poll_cached_pids().is_none());
+        scanner.ui_pid = Some(std::process::id());
+        assert!(scanner.poll_cached_pids().is_none());
+    }
+
+    #[test]
+    fn ro_watcher_skips_portal_and_caches_failed_dir() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let mut watcher = RoDirectoryWatcher::new(tx);
+        let portal = PathBuf::from("/run/user/1000/doc/abcdef12/Records");
+        assert!(!watcher.sync_dir(Some(&portal)));
+        assert_eq!(watcher.failed_dir.as_ref(), Some(&portal));
+
+        let missing = PathBuf::from("/tmp/cosmic_gsr_nonexistent_ro_dir_12345");
+        assert!(!watcher.sync_dir(Some(&missing)));
+        assert_eq!(watcher.failed_dir.as_ref(), Some(&missing));
+        assert!(!watcher.sync_dir(Some(&missing)));
+    }
+
+    #[test]
     fn python_host_watcher_script_valid_and_testable() {
         let py_test = r#"
-import importlib.util, os, sys
-spec = importlib.util.spec_from_file_location("hw", sys.argv[1])
+import importlib.util, subprocess, sys
+script = sys.argv[1]
+spec = importlib.util.spec_from_file_location("hw", script)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
+
 assert mod.is_under_dir("/foo/bar.mp4", "/")
 assert mod.is_under_dir("/a/b/c.mp4", "/a/b")
 assert not mod.is_under_dir("/a/bc/d.mp4", "/a/b")
 assert mod.strip_deleted_suffix("/x/y.gsr (deleted)") == "/x/y.gsr"
 assert mod.is_portal_doc_dir("/run/user/1000/doc/abc123/Records")
+
+has_replay, has_info, o_path, ro_dir = mod.parse_args(
+    ["gpu-screen-recorder", "-w", "eDP-1", "-r", "30", "-o", "/clips", "-ro", "/recs"]
+)
+assert has_replay and not has_info and o_path == "/clips" and ro_dir == "/recs"
+
+assert mod.classify_gsr_process(0, ["gpu-screen-recorder", "-w", "screen", "-o", "/v/a.mp4"]) == (True, False)
+assert mod.classify_gsr_process(0, ["gpu-screen-recorder", "-w", "screen", "-o", "/p/a.png"]) == (False, False)
+assert mod.classify_gsr_process(0, ["gpu-screen-recorder", "--list-monitors"]) == (False, False)
+assert mod.classify_gsr_process(0, ["gpu-screen-recorder", "-w", "screen", "-r", "30", "-o", "/clips"]) == (False, True)
+
+assert mod.check_cached_pids(1000, ["1"], []) is None
+assert mod.check_cached_pids(1000, [], []) is None
+
+res = subprocess.run([sys.executable, "-B", script, "--once", "--with-backend"], capture_output=True, text=True, check=True)
+lines = [l for l in res.stdout.splitlines() if l.strip()]
+assert lines[0].startswith("STATUS "), lines
+assert len(lines[0].split()) == 5, lines
+assert lines[1].startswith("BACKEND "), lines
 "#;
         let script_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/host_watcher.py");
         let output = std::process::Command::new("python3")

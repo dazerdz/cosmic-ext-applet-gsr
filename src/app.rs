@@ -2,6 +2,8 @@
 
 //! COSMIC panel applet UI and event loop.
 
+use std::time::{Duration, Instant};
+
 use crate::error::AppletError;
 use crate::fl;
 use crate::folders::{UserFolder, open_user_folder};
@@ -9,6 +11,7 @@ use crate::gsr::{
     GsrAction, GsrStatus, perform_action, poll_gsr_status_async, status_subscription,
 };
 use crate::notify_dbus::notify_error;
+use crate::runtime;
 use cosmic::applet::{menu_button, padded_control};
 use cosmic::cosmic_theme::Spacing;
 use cosmic::iced::widget::{column, container, row, stack};
@@ -18,17 +21,21 @@ use cosmic::iced::{
 use cosmic::prelude::*;
 use cosmic::surface;
 use cosmic::theme;
+use cosmic::widget::button::Catalog as ButtonCatalog;
 use cosmic::widget::{divider, icon, space, text};
 
 const ICON_SYMBOLIC_SVG: &[u8] = include_bytes!("../resources/icon-symbolic.svg");
 const RECORDING_DOT_COLOR: Color = Color::from_rgb8(0xE5, 0x39, 0x35);
+const POPUP_OPENING_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct AppModel {
     core: cosmic::Core,
     icon_handle: icon::Handle,
     popup: Option<window::Id>,
-    popup_opening: bool,
-    action_in_flight: bool,
+    popup_opening_since: Option<Instant>,
+    gsr_action_in_flight: bool,
+    folder_action_in_flight: bool,
+    status_loaded: bool,
     status: GsrStatus,
     last_error: Option<String>,
 }
@@ -39,8 +46,10 @@ pub enum Message {
     PopupClosed(window::Id),
     StatusUpdated(GsrStatus),
     RunGsr(GsrAction),
+    ReplayUnavailable,
     OpenFolder(UserFolder),
-    ActionFinished(Result<(), AppletError>),
+    GsrActionFinished(Result<(), AppletError>),
+    FolderActionFinished(Result<(), AppletError>),
     NotificationSent,
 }
 
@@ -67,8 +76,10 @@ impl cosmic::Application for AppModel {
             core,
             icon_handle: icon::from_svg_bytes(ICON_SYMBOLIC_SVG).symbolic(true),
             popup: None,
-            popup_opening: false,
-            action_in_flight: false,
+            popup_opening_since: None,
+            gsr_action_in_flight: false,
+            folder_action_in_flight: false,
+            status_loaded: false,
             status: GsrStatus::default(),
             last_error: None,
         };
@@ -150,8 +161,8 @@ impl cosmic::Application for AppModel {
             space_xxs, space_s, ..
         } = theme::active().cosmic().spacing;
 
-        let can_run_gsr = self.status.is_installed && !self.action_in_flight;
-        let can_save_replay = can_run_gsr && self.status.ui_running;
+        let can_run_gsr = self.status.is_installed && !self.gsr_action_in_flight;
+        let can_save_replay = can_run_gsr && self.status.ui_running && self.status.replay_running;
 
         // Block 1: GPU Screen Recorder controls
         let record_row = if self.status.is_recording {
@@ -202,12 +213,25 @@ impl cosmic::Application for AppModel {
             )))
         };
 
-        let replay_row = menu_row(
-            "document-save-symbolic",
-            fl!("save-replay"),
-            can_save_replay.then_some(Message::RunGsr(GsrAction::SaveReplay)),
-            space_xxs,
-        );
+        let replay_row = if can_save_replay {
+            menu_row(
+                "document-save-symbolic",
+                fl!("save-replay"),
+                Some(Message::RunGsr(GsrAction::SaveReplay)),
+                space_xxs,
+            )
+        } else if can_run_gsr {
+            menu_row(
+                "document-save-symbolic",
+                fl!("save-replay"),
+                Some(Message::ReplayUnavailable),
+                space_xxs,
+            )
+            .class(muted_applet_menu_button_class())
+        } else {
+            menu_row("document-save-symbolic", fl!("save-replay"), None, space_xxs)
+                .class(muted_applet_menu_button_class())
+        };
 
         let screenshot_monitor_row = menu_row(
             "camera-photo-symbolic",
@@ -227,14 +251,15 @@ impl cosmic::Application for AppModel {
         let pictures_row = menu_row(
             "folder-pictures-symbolic",
             fl!("pictures-folder"),
-            (!self.action_in_flight).then_some(Message::OpenFolder(UserFolder::Pictures)),
+            (!self.folder_action_in_flight)
+                .then_some(Message::OpenFolder(UserFolder::Pictures)),
             space_xxs,
         );
 
         let videos_row = menu_row(
             "folder-videos-symbolic",
             fl!("videos-folder"),
-            (!self.action_in_flight).then_some(Message::OpenFolder(UserFolder::Videos)),
+            (!self.folder_action_in_flight).then_some(Message::OpenFolder(UserFolder::Videos)),
             space_xxs,
         );
 
@@ -249,17 +274,21 @@ impl cosmic::Application for AppModel {
         ]
         .padding([8, 0]);
 
-        if !self.status.is_installed {
+        if self.status_loaded && self.status.host_python_missing {
+            content = content
+                .push(padded_control(divider::horizontal::default()).padding([space_xxs, space_s]))
+                .push(padded_control(text::caption(fl!("err-python-missing"))));
+        } else if self.status_loaded && !self.status.is_installed {
             content = content
                 .push(padded_control(divider::horizontal::default()).padding([space_xxs, space_s]))
                 .push(padded_control(text::caption(fl!("gsr-missing"))));
-        } else if !self.status.ui_running {
+        } else if self.status_loaded && !self.status.ui_running {
             content = content
                 .push(padded_control(divider::horizontal::default()).padding([space_xxs, space_s]))
                 .push(menu_row(
                     "media-playback-start-symbolic",
                     fl!("start-gsr-ui"),
-                    (!self.action_in_flight).then_some(Message::RunGsr(GsrAction::StartUi)),
+                    (!self.gsr_action_in_flight).then_some(Message::RunGsr(GsrAction::StartUi)),
                     space_xxs,
                 ));
         }
@@ -279,12 +308,15 @@ impl cosmic::Application for AppModel {
         match message {
             Message::TogglePopup => {
                 if let Some(p) = self.popup.take() {
-                    self.popup_opening = false;
+                    self.popup_opening_since = None;
                     self.last_error = None;
                     return surface::surface_task(surface::action::destroy_popup(p));
                 }
 
-                if self.popup_opening {
+                if self
+                    .popup_opening_since
+                    .is_some_and(|t| t.elapsed() < POPUP_OPENING_TIMEOUT)
+                {
                     return Task::none();
                 }
 
@@ -292,12 +324,13 @@ impl cosmic::Application for AppModel {
                     return Task::none();
                 };
 
-                self.popup_opening = true;
+                self.last_error = None;
+                self.popup_opening_since = Some(Instant::now());
                 return surface::surface_task(surface::action::app_popup(
                     |_| Default::default(),
                     move |app: &mut AppModel| {
                         let new_id = window::Id::unique();
-                        app.popup_opening = false;
+                        app.popup_opening_since = None;
                         if let Some(old_id) = app.popup.replace(new_id) {
                             eprintln!(
                                 "cosmic-ext-applet-gsr: replaced active popup {old_id:?} with {new_id:?}"
@@ -321,54 +354,70 @@ impl cosmic::Application for AppModel {
                 ));
             }
             Message::PopupClosed(id) => {
+                self.popup_opening_since = None;
                 if self.popup.as_ref() == Some(&id) {
                     self.popup = None;
-                    self.popup_opening = false;
                     self.last_error = None;
                 }
             }
             Message::StatusUpdated(status) => {
+                self.status_loaded = true;
                 self.status = status;
             }
             Message::RunGsr(action) => {
-                if self.action_in_flight {
+                if self.gsr_action_in_flight {
                     return Task::none();
                 }
-                self.action_in_flight = true;
+                self.gsr_action_in_flight = true;
                 self.last_error = None;
                 let close_task = self.close_popup_task();
                 let action_task = Task::perform(perform_action(action), |res| {
-                    cosmic::action::app(Message::ActionFinished(res))
+                    cosmic::action::app(Message::GsrActionFinished(res))
                 });
                 return Task::batch([close_task, action_task]);
             }
+            Message::ReplayUnavailable => {
+                let close_task = self.close_popup_task();
+                let summary = fl!("app-title");
+                let body = AppletError::ReplayDisabled.to_localized_string();
+                let notify_task = Task::perform(
+                    async move {
+                        notify_error(&summary, &body).await;
+                    },
+                    |()| cosmic::action::app(Message::NotificationSent),
+                );
+                return Task::batch([close_task, notify_task]);
+            }
             Message::OpenFolder(folder) => {
-                if self.action_in_flight {
+                if self.folder_action_in_flight {
                     return Task::none();
                 }
-                self.action_in_flight = true;
+                self.folder_action_in_flight = true;
                 self.last_error = None;
                 let close_task = self.close_popup_task();
                 let open_task = Task::perform(open_user_folder(folder), |res| {
-                    cosmic::action::app(Message::ActionFinished(res))
+                    cosmic::action::app(Message::FolderActionFinished(res))
                 });
                 return Task::batch([close_task, open_task]);
             }
-            Message::ActionFinished(res) => {
-                self.action_in_flight = false;
-                if let Err(err) = res {
-                    let localized = err.to_localized_string();
-                    self.last_error = Some(localized.clone());
-                    if self.popup.is_none() {
-                        let summary = fl!("app-title");
-                        return Task::perform(
-                            async move {
-                                notify_error(&summary, &localized).await;
-                            },
-                            |()| cosmic::action::app(Message::NotificationSent),
-                        );
-                    }
+            Message::GsrActionFinished(res) => {
+                self.gsr_action_in_flight = false;
+                let err_task = self.handle_action_result(res);
+                if runtime::use_host_bridge() {
+                    let refresh_task = Task::perform(
+                        async {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            poll_gsr_status_async().await
+                        },
+                        |status| cosmic::action::app(Message::StatusUpdated(status)),
+                    );
+                    return Task::batch([err_task, refresh_task]);
                 }
+                return err_task;
+            }
+            Message::FolderActionFinished(res) => {
+                self.folder_action_in_flight = false;
+                return self.handle_action_result(res);
             }
             Message::NotificationSent => {}
         }
@@ -382,12 +431,53 @@ impl cosmic::Application for AppModel {
 
 impl AppModel {
     fn close_popup_task(&mut self) -> Task<cosmic::Action<Message>> {
-        self.popup_opening = false;
+        self.popup_opening_since = None;
         if let Some(p) = self.popup.take() {
             surface::surface_task(surface::action::destroy_popup(p))
         } else {
             Task::none()
         }
+    }
+
+    fn handle_action_result(&mut self, res: Result<(), AppletError>) -> Task<cosmic::Action<Message>> {
+        if let Err(err) = res {
+            let localized = err.to_localized_string();
+            if self.popup.is_some() {
+                self.last_error = Some(localized);
+            } else {
+                let summary = fl!("app-title");
+                return Task::perform(
+                    async move {
+                        notify_error(&summary, &localized).await;
+                    },
+                    |()| cosmic::action::app(Message::NotificationSent),
+                );
+            }
+        }
+        Task::none()
+    }
+}
+
+fn muted_applet_menu_button_class() -> cosmic::theme::Button {
+    let muted_style = |focused: bool, theme: &cosmic::Theme| {
+        let mut style = theme.disabled(&cosmic::theme::Button::AppletMenu);
+        let faded = Color::from(theme.cosmic().background(theme.transparent).on).scale_alpha(0.42);
+        style.background = Some(Background::Color(Color::TRANSPARENT));
+        style.icon_color = Some(faded);
+        style.text_color = Some(faded);
+        if focused {
+            style.outline_width = 1.0;
+            style.outline_color = theme.cosmic().accent.base.into();
+            style.border_width = 2.0;
+            style.border_color = Color::TRANSPARENT;
+        }
+        style
+    };
+    cosmic::theme::Button::Custom {
+        active: Box::new(muted_style),
+        disabled: Box::new(move |theme| muted_style(false, theme)),
+        hovered: Box::new(muted_style),
+        pressed: Box::new(muted_style),
     }
 }
 
