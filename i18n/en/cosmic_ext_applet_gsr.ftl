@@ -12,7 +12,9 @@ screenshot-region = Take screenshot (region)
 pictures-folder = Pictures folder
 videos-folder = Videos folder
 
-start-gsr-ui = Start GPU Screen Recorder UI
+start-gsr-ui = Launch GSR
+launching-gsr = Starting GSR...
+gsr-closed-prompt = You need to run GPU Screen Recorder to enable the features.
 gsr-ui-not-running = GPU Screen Recorder UI is not running
 gsr-missing = GPU Screen Recorder UI (gsr-ui-cli) is not installed
 err-command-failed = Failed to run GPU Screen Recorder action

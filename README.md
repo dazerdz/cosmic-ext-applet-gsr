@@ -19,7 +19,7 @@ A native [COSMIC](https://system76.com/cosmic) panel applet that acts as a quick
     5. **Pictures folder** (`XDG_PICTURES_DIR`)
     6. **Videos folder** (`XDG_VIDEOS_DIR`)
     Folders open non-blockingly via `gio open` with a detached `xdg-open` fallback.
-- **Silent Auto-Start:** Automatically launches `gsr-ui` silently (`launch-daemon`, or `--command=gsr-ui` for the Flatpak backend) when needed if the UI daemon is not yet running.
+- **Closed-State Prompt & Live Launch:** When `gsr-ui` is not running (or unavailable), the popup displays a compact status prompt with a **Launch GSR** button that stays open while starting (`launch-daemon`, or `--command=gsr-ui` for the Flatpak backend) and transitions directly into the full menu once ready.
 - **Native & Flatpak Support:** Automatically detects native `gsr-ui-cli` in `$PATH` or the Flathub Flatpak (`com.dec05eba.gpu_screen_recorder`, cached with a short TTL), and works both natively and from inside a Flatpak sandbox via `flatpak-spawn --host`.
 - **Localized UI & Error Notifications:** Built-in English (`en`) and Spanish (`es`) translations. If an action fails after the popup closes (or if host `python3` is missing in Flatpak mode), a localized desktop notification is sent via `org.freedesktop.Notifications` / XDG Portal.
 

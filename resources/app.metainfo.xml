@@ -30,14 +30,19 @@
   <screenshots>
     <screenshot type="default">
       <caption>Applet dropdown menu in idle state</caption>
-      <image type="source" width="1920" height="1080">https://raw.githubusercontent.com/dazerdz/cosmic-ext-applet-gsr/v0.1.2/resources/screenshots/menu-idle.png</image>
+      <image type="source" width="1920" height="1080">https://raw.githubusercontent.com/dazerdz/cosmic-ext-applet-gsr/v0.1.3/resources/screenshots/menu-idle.png</image>
     </screenshot>
     <screenshot>
       <caption>Applet dropdown menu and panel dot indicator while recording</caption>
-      <image type="source" width="1920" height="1080">https://raw.githubusercontent.com/dazerdz/cosmic-ext-applet-gsr/v0.1.2/resources/screenshots/menu-recording.png</image>
+      <image type="source" width="1920" height="1080">https://raw.githubusercontent.com/dazerdz/cosmic-ext-applet-gsr/v0.1.3/resources/screenshots/menu-recording.png</image>
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.3" date="2026-12-10">
+      <description>
+        <p>Improved closed-state UX: shows a compact prompt when GPU Screen Recorder is not running with a live Launch GSR button that keeps the popup open while starting and transitions automatically to the full menu once ready.</p>
+      </description>
+    </release>
     <release version="0.1.2" date="2026-12-10">
       <description>
         <p>Audit fixes and UX improvements: Flatpak gsr-ui launch-daemon fix, non-blocking XDG folder launch via gio open, adaptive proc watcher with replay status detection, muted clickable Save replay prompt notification, unified zbus 6, full-color desktop icon, and localized error messages.</p>

@@ -22,7 +22,7 @@ use cosmic::prelude::*;
 use cosmic::surface;
 use cosmic::theme;
 use cosmic::widget::button::Catalog as ButtonCatalog;
-use cosmic::widget::{divider, icon, space, text};
+use cosmic::widget::{button, divider, icon, space, text};
 
 const ICON_SYMBOLIC_SVG: &[u8] = include_bytes!("../resources/icon-symbolic.svg");
 const RECORDING_DOT_COLOR: Color = Color::from_rgb8(0xE5, 0x39, 0x35);
@@ -158,8 +158,76 @@ impl cosmic::Application for AppModel {
         }
 
         let Spacing {
-            space_xxs, space_s, ..
+            space_xxs,
+            space_xs,
+            space_s,
+            space_m,
+            ..
         } = theme::active().cosmic().spacing;
+
+        if self.status_loaded
+            && (self.status.host_python_missing
+                || !self.status.is_installed
+                || !self.status.ui_running)
+        {
+            let mut content = column![]
+                .spacing(space_s)
+                .padding([space_m, space_m])
+                .width(Length::Fill)
+                .align_x(Alignment::Center);
+
+            if self.status.host_python_missing {
+                content = content.push(
+                    text::body(fl!("err-python-missing"))
+                        .align_x(Alignment::Center)
+                        .width(Length::Fill),
+                );
+            } else if !self.status.is_installed {
+                content = content.push(
+                    text::body(fl!("gsr-missing"))
+                        .align_x(Alignment::Center)
+                        .width(Length::Fill),
+                );
+            } else {
+                content = content.push(
+                    text::body(fl!("gsr-closed-prompt"))
+                        .align_x(Alignment::Center)
+                        .width(Length::Fill),
+                );
+
+                let launch_label = if self.gsr_action_in_flight {
+                    fl!("launching-gsr")
+                } else {
+                    fl!("start-gsr-ui")
+                };
+
+                let launch_button = button::custom(
+                    row![
+                        symbolic_icon("media-playback-start-symbolic", 16),
+                        text::body(launch_label),
+                    ]
+                    .spacing(space_xxs)
+                    .align_y(Alignment::Center),
+                )
+                .padding([space_xs, space_s])
+                .class(cosmic::theme::Button::Standard)
+                .on_press_maybe(
+                    (!self.gsr_action_in_flight).then_some(Message::RunGsr(GsrAction::StartUi)),
+                );
+
+                content = content.push(launch_button);
+            }
+
+            if let Some(err) = &self.last_error {
+                content = content.push(
+                    text::caption(err)
+                        .align_x(Alignment::Center)
+                        .width(Length::Fill),
+                );
+            }
+
+            return self.core.applet.popup_container(content).into();
+        }
 
         let can_run_gsr = self.status.is_installed && !self.gsr_action_in_flight;
         let can_save_replay = can_run_gsr && self.status.ui_running && self.status.replay_running;
@@ -274,25 +342,6 @@ impl cosmic::Application for AppModel {
         ]
         .padding([8, 0]);
 
-        if self.status_loaded && self.status.host_python_missing {
-            content = content
-                .push(padded_control(divider::horizontal::default()).padding([space_xxs, space_s]))
-                .push(padded_control(text::caption(fl!("err-python-missing"))));
-        } else if self.status_loaded && !self.status.is_installed {
-            content = content
-                .push(padded_control(divider::horizontal::default()).padding([space_xxs, space_s]))
-                .push(padded_control(text::caption(fl!("gsr-missing"))));
-        } else if self.status_loaded && !self.status.ui_running {
-            content = content
-                .push(padded_control(divider::horizontal::default()).padding([space_xxs, space_s]))
-                .push(menu_row(
-                    "media-playback-start-symbolic",
-                    fl!("start-gsr-ui"),
-                    (!self.gsr_action_in_flight).then_some(Message::RunGsr(GsrAction::StartUi)),
-                    space_xxs,
-                ));
-        }
-
         if let Some(err) = &self.last_error {
             content = content.push(padded_control(text::caption(err)));
         }
@@ -370,7 +419,11 @@ impl cosmic::Application for AppModel {
                 }
                 self.gsr_action_in_flight = true;
                 self.last_error = None;
-                let close_task = self.close_popup_task();
+                let close_task = if matches!(action, GsrAction::StartUi) {
+                    Task::none()
+                } else {
+                    self.close_popup_task()
+                };
                 let action_task = Task::perform(perform_action(action), |res| {
                     cosmic::action::app(Message::GsrActionFinished(res))
                 });
@@ -402,6 +455,7 @@ impl cosmic::Application for AppModel {
             }
             Message::GsrActionFinished(res) => {
                 self.gsr_action_in_flight = false;
+                let is_ok = res.is_ok();
                 let err_task = self.handle_action_result(res);
                 if runtime::use_host_bridge() {
                     let refresh_task = Task::perform(
@@ -411,6 +465,12 @@ impl cosmic::Application for AppModel {
                         },
                         |status| cosmic::action::app(Message::StatusUpdated(status)),
                     );
+                    return Task::batch([err_task, refresh_task]);
+                }
+                if is_ok && self.popup.is_some() {
+                    let refresh_task = Task::perform(poll_gsr_status_async(), |status| {
+                        cosmic::action::app(Message::StatusUpdated(status))
+                    });
                     return Task::batch([err_task, refresh_task]);
                 }
                 return err_task;
