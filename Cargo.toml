@@ -1,6 +1,6 @@
 [package]
 name = "cosmic-ext-applet-gsr"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "GPL-3.0-only"
 authors = ["DazerDz <367237669+dazerdz@users.noreply.github.com>"]
@@ -12,13 +12,12 @@ xdgen = "0.1"
 
 [dependencies]
 dirs = "7.0"
-futures = "0.3"
 i18n-embed = { version = "0.16", features = ["fluent-system", "desktop-requester"] }
 i18n-embed-fl = "0.10"
+notify = "8"
 rust-embed = "8.11"
-rustix = { version = "1.1", features = ["process"] }
-tokio = { version = "1.54", features = ["full"] }
-zbus = { version = "6.0", default-features = false, features = ["tokio"] }
+tokio = { version = "1.54", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [dependencies.libcosmic]
 git = "https://github.com/pop-os/libcosmic.git"

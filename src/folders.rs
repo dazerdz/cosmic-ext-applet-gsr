@@ -5,9 +5,15 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::Command;
 
+use crate::error::AppletError;
 use crate::runtime;
+
+const HOST_FOLDERS_SH: &str = include_str!("../scripts/host_folders.sh");
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(3);
+const HOST_LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserFolder {
@@ -30,77 +36,6 @@ impl UserFolder {
         }
     }
 }
-
-const HOST_RESOLVE_DIR_SH: &str = r#"
-dir=""
-if command -v xdg-user-dir >/dev/null 2>&1; then
-  dir="$(xdg-user-dir "$1" 2>/dev/null || true)"
-fi
-if [ -z "$dir" ] && [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/user-dirs.dirs" ]; then
-  line="$(grep -E "^XDG_${1}_DIR=" "${XDG_CONFIG_HOME:-$HOME/.config}/user-dirs.dirs" | tail -n 1 || true)"
-  if [ -n "$line" ]; then
-    val="${line#*=}"
-    val="${val%\"}"
-    val="${val#\"}"
-    dir="${val#\$HOME}"
-    if [ "$dir" != "$val" ]; then
-      dir="$HOME$dir"
-    else
-      dir="$val"
-    fi
-  fi
-fi
-if [ -z "$dir" ]; then
-  dir="$HOME/$2"
-fi
-printf '%s\n' "$dir"
-"#;
-
-const HOST_OPEN_DIR_SH: &str = r#"
-dir=""
-if command -v xdg-user-dir >/dev/null 2>&1; then
-  dir="$(xdg-user-dir "$1" 2>/dev/null || true)"
-fi
-if [ -z "$dir" ] && [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/user-dirs.dirs" ]; then
-  line="$(grep -E "^XDG_${1}_DIR=" "${XDG_CONFIG_HOME:-$HOME/.config}/user-dirs.dirs" | tail -n 1 || true)"
-  if [ -n "$line" ]; then
-    val="${line#*=}"
-    val="${val%\"}"
-    val="${val#\"}"
-    sub="${val#\$HOME}"
-    if [ "$sub" != "$val" ]; then
-      dir="$HOME$sub"
-    else
-      dir="$val"
-    fi
-  fi
-fi
-if [ -z "$dir" ]; then
-  dir="$HOME/$2"
-fi
-if [ ! -d "$dir" ]; then
-  parent="$(dirname "$dir")"
-  if [ "$parent" = "$HOME" ]; then
-    mkdir -p "$dir" 2>/dev/null || true
-  fi
-  if [ ! -d "$dir" ]; then
-    if [ -d "$HOME" ]; then
-      dir="$HOME"
-    else
-      printf 'Folder does not exist: %s\n' "$dir" >&2
-      exit 1
-    fi
-  fi
-fi
-if command -v xdg-open >/dev/null 2>&1; then
-  xdg-open "$dir" </dev/null >/dev/null 2>&1
-elif command -v gio >/dev/null 2>&1; then
-  gio open "$dir" </dev/null >/dev/null 2>&1
-else
-  printf 'Neither xdg-open nor gio was found on host\n' >&2
-  exit 1
-fi
-"#;
 
 /// Resolve standard XDG Pictures/Videos folder for the active user,
 /// honoring `~/.config/user-dirs.dirs` in any locale and falling back to `$HOME`.
@@ -131,8 +66,9 @@ fn resolve_folder_host_sync(folder: UserFolder) -> Option<PathBuf> {
         "sh",
         &[
             "-c",
-            HOST_RESOLVE_DIR_SH,
+            HOST_FOLDERS_SH,
             "sh",
+            "resolve",
             folder.xdg_token(),
             folder.fallback_name(),
         ],
@@ -148,7 +84,7 @@ fn resolve_folder_host_sync(folder: UserFolder) -> Option<PathBuf> {
     let line = String::from_utf8_lossy(&output.stdout)
         .lines()
         .next()?
-        .trim()
+        .trim_end_matches(['\r', '\n'])
         .to_string();
     if line.is_empty() {
         None
@@ -158,7 +94,7 @@ fn resolve_folder_host_sync(folder: UserFolder) -> Option<PathBuf> {
 }
 
 /// Open the resolved XDG folder with the user's default file manager.
-pub async fn open_user_folder(folder: UserFolder) -> Result<(), String> {
+pub async fn open_user_folder(folder: UserFolder) -> Result<(), AppletError> {
     if runtime::use_host_bridge() {
         return open_folder_on_host(folder).await;
     }
@@ -174,67 +110,81 @@ pub async fn open_user_folder(folder: UserFolder) -> Result<(), String> {
             if let Some(home) = dirs::home_dir().filter(|h| h.exists()) {
                 path = home;
             } else {
-                return Err(format!("Folder does not exist: {}", path.display()));
+                return Err(AppletError::FolderFailed(format!(
+                    "Folder does not exist: {}",
+                    path.display()
+                )));
             }
         }
     }
 
-    let xdg_result = Command::new("xdg-open")
+    let xdg_future = Command::new("xdg-open")
         .arg(&path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .await;
+        .status();
 
-    match xdg_result {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("xdg-open exited with {status}")),
-        Err(_) => {
-            // Fallback to `gio open` if `xdg-open` is unavailable.
-            let gio_status = Command::new("gio")
-                .arg("open")
-                .arg(&path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await
-                .map_err(|err| format!("Failed to open {}: {err}", path.display()))?;
+    match tokio::time::timeout(LAUNCH_TIMEOUT, xdg_future).await {
+        Ok(Ok(status)) if status.success() => return Ok(()),
+        // Timed out waiting on a file manager that stays attached to the foreground.
+        Err(_) => return Ok(()),
+        Ok(Ok(_)) | Ok(Err(_)) => {}
+    }
 
-            if gio_status.success() {
-                Ok(())
-            } else {
-                Err(format!("gio open exited with {gio_status}"))
-            }
-        }
+    // Fallback to `gio open` if `xdg-open` is missing or returned a non-zero exit code.
+    let gio_future = Command::new("gio")
+        .arg("open")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    match tokio::time::timeout(LAUNCH_TIMEOUT, gio_future).await {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Err(_) => Ok(()),
+        Ok(Ok(status)) => Err(AppletError::FolderFailed(format!(
+            "gio open exited with {status}"
+        ))),
+        Ok(Err(err)) => Err(AppletError::FolderFailed(format!(
+            "{}: {err}",
+            path.display()
+        ))),
     }
 }
 
-async fn open_folder_on_host(folder: UserFolder) -> Result<(), String> {
-    let output = runtime::host_command(
+async fn open_folder_on_host(folder: UserFolder) -> Result<(), AppletError> {
+    let future = runtime::host_command(
         "sh",
         &[
             "-c",
-            HOST_OPEN_DIR_SH,
+            HOST_FOLDERS_SH,
             "sh",
+            "open",
             folder.xdg_token(),
             folder.fallback_name(),
         ],
     )
     .stdin(Stdio::null())
-    .output()
-    .await
-    .map_err(|err| format!("Failed to open folder on host: {err}"))?;
+    .output();
+
+    let output = tokio::time::timeout(HOST_LAUNCH_TIMEOUT, future)
+        .await
+        .map_err(|_| AppletError::FolderFailed("Host folder launcher timed out".to_string()))?
+        .map_err(|err| AppletError::FolderFailed(err.to_string()))?;
 
     if output.status.success() {
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         if stderr.is_empty() {
-            Err(format!("Host folder launcher exited with {}", output.status))
+            Err(AppletError::FolderFailed(format!(
+                "Host folder launcher exited with {}",
+                output.status
+            )))
         } else {
-            Err(stderr)
+            Err(AppletError::FolderFailed(stderr))
         }
     }
 }
@@ -249,5 +199,34 @@ mod tests {
         let vids = resolve_folder_local(UserFolder::Videos);
         assert!(!pics.as_os_str().is_empty());
         assert!(!vids.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn host_folders_script_resolves_custom_user_dirs() {
+        let temp_base =
+            std::env::temp_dir().join(format!("cosmic_gsr_folders_test_{}", std::process::id()));
+        let fake_home = temp_base.join("home");
+        let xdg_cfg = temp_base.join("config");
+        let _ = std::fs::create_dir_all(&fake_home);
+        let _ = std::fs::create_dir_all(&xdg_cfg);
+        std::fs::write(
+            xdg_cfg.join("user-dirs.dirs"),
+            "XDG_PICTURES_DIR=\"$HOME/Mis Fotos\"\nXDG_VIDEOS_DIR=\"${HOME}/Mis Videos\"\n",
+        )
+        .unwrap();
+
+        let out_pics = std::process::Command::new("sh")
+            .args(["-c", HOST_FOLDERS_SH, "sh", "resolve", "PICTURES", "Pictures"])
+            .env("HOME", &fake_home)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&temp_base);
+
+        assert!(out_pics.status.success());
+        let resolved = String::from_utf8_lossy(&out_pics.stdout).trim().to_string();
+        assert!(!resolved.is_empty());
     }
 }

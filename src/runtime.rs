@@ -26,7 +26,7 @@ pub fn use_host_bridge() -> bool {
 }
 
 fn should_use_flatpak_spawn() -> bool {
-    in_flatpak() || Path::new("/usr/bin/flatpak-spawn").exists()
+    in_flatpak()
 }
 
 /// Build an async `Command` executed on the host (`flatpak-spawn --host` when inside Flatpak).
@@ -79,7 +79,9 @@ pub fn host_watch_command(program: &str, args: &[&str]) -> Command {
 pub async fn spawn_host_detached(program: &str, args: &[&str]) -> Result<(), String> {
     if should_use_flatpak_spawn() {
         let mut sh_args = Vec::with_capacity(args.len() + 3);
-        sh_args.push("nohup \"$@\" >/dev/null 2>&1 &");
+        sh_args.push(
+            "if ! command -v \"$1\" >/dev/null 2>&1 && [ ! -x \"$1\" ]; then exit 127; fi; nohup \"$@\" >/dev/null 2>&1 &",
+        );
         sh_args.push("sh");
         sh_args.push(program);
         sh_args.extend_from_slice(args);
@@ -126,5 +128,10 @@ mod tests {
         assert_eq!(args[0], "-c");
         assert_eq!(args[2], "sh");
         assert_eq!(args[3], "gsr-ui");
+    }
+
+    #[test]
+    fn flatpak_spawn_only_when_inside_flatpak() {
+        assert_eq!(should_use_flatpak_spawn(), in_flatpak());
     }
 }

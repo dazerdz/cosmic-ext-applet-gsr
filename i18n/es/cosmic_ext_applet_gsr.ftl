@@ -17,3 +17,4 @@ gsr-ui-not-running = GPU Screen Recorder UI no está en ejecución
 gsr-missing = GPU Screen Recorder UI (gsr-ui-cli) no está instalado
 err-command-failed = Error al ejecutar acción en GPU Screen Recorder
 err-folder-failed = No se pudo abrir la carpeta
+err-start-timeout = Tiempo de espera agotado al iniciar GPU Screen Recorder UI

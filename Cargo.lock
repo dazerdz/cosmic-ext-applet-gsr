@@ -949,18 +949,17 @@ dependencies = [
 
 [[package]]
 name = "cosmic-ext-applet-gsr"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dirs",
- "futures",
  "i18n-embed",
  "i18n-embed-fl",
  "libcosmic",
+ "notify",
  "rust-embed",
- "rustix 1.1.6",
  "tokio",
  "xdgen",
- "zbus 6.6.0",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -5054,7 +5053,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -6628,6 +6626,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",
