@@ -88,6 +88,6 @@ Other CLI flags: `--version` (`-V`) and `--help` (`-h`).
 
 Licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
 
-## Acknowledgments
+## Engineering & AI Disclosure
 
-This project was developed 100% with artificial intelligence (**Google Antigravity**) under continuous human supervision, direction, and testing.
+While **Google Antigravity** handled code generation, this project was not built on autopilot. Every architectural choice, integration constraint, failure-recovery strategy, and real-environment test was intentionally directed, verified, and refined by the author—prioritizing reliability and maintainability over speed.
